@@ -9229,7 +9229,177 @@ async def staffupdate_cmd(ctx, message_ref: str = None):
     except (discord.Forbidden, discord.NotFound, discord.HTTPException):
         pass
 
+# #############################################################################
+# PART 7: NATURAL-LANGUAGE "give role"
+# Paste this block ABOVE the line:   if not TOKEN:
+#
+# Staff (Perm 5+, same as +addrole) can just type in chat, no prefix:
+#   give @user Trial Moderator          give role @user Event Host
+#   give Trial Moderator to @user       give @Event Host @user   (role ping + user ping)
+#   give Geek Trial Moderator           (person by name, role by exact name)
+#   give Geek the Event Host role       (reply to someone: "give Event Host")
+# If the bot can't tell WHO and WHICH ROLE, it stays silent (normal chat is ignored).
+# Role hierarchy / permission checks are the same ones +addrole uses.
+# ############################################################################# 
+from types import SimpleNamespace
 
+NATURAL_GIVE_RE = re.compile(
+    r"^\s*(?:pls\s+|please\s+)?(?:give|grant|add)\s+(?:the\s+)?(?:role\s+)?(.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _clean_give_text(text):
+    text = re.sub(r"<@!?\d{15,22}>|<@&\d{15,22}>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" :,-–—")
+    # trim connector words from both ends: "Event Host to" / "to Event Host"
+    while True:
+        new = re.sub(r"^(?:to|for|the|role)\s+|\s+(?:to|for|role)$", "", text, flags=re.I).strip(" :,-–—")
+        if new == text:
+            return text
+        text = new
+
+
+def _find_member_by_name(guild, name):
+    wanted = _norm_name(name)
+    if not wanted:
+        return None
+
+    def names(m):
+        return {_norm_name(x) for x in (m.display_name, m.name, getattr(m, "global_name", None)) if x}
+
+    for matcher in (lambda n: n == wanted, lambda n: n.startswith(wanted)):
+        hits = [m for m in guild.members if not m.bot and any(matcher(n) for n in names(m))]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            return None  # ambiguous, so don't guess
+    return None
+
+
+def _find_role_exact(guild, name):
+    wanted = _norm_name(name)
+    if not wanted:
+        return None
+    hits = [r for r in guild.roles if not r.is_default() and _norm_name(r.name) == wanted]
+    return hits[0] if len(hits) == 1 else None
+
+
+async def _natural_give_parse(message, rest):
+    """Return (member, role) or (None, None)."""
+    guild = message.guild
+    ctx_like = SimpleNamespace(guild=guild)
+
+    role = None
+    for rid in re.findall(r"<@&(\d{15,22})>", rest):
+        r = guild.get_role(int(rid))
+        if r is not None:
+            role = r
+            break
+
+    member = None
+    user_ping = re.search(r"<@!?(\d{15,22})>", rest)
+    if user_ping:
+        uid = int(user_ping.group(1))
+        member = guild.get_member(uid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(uid)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                member = None
+
+    leftover = _clean_give_text(rest)
+
+    # Role ping + user ping
+    if member is not None and role is not None:
+        return member, role
+    # User ping, role typed by name
+    if member is not None:
+        if leftover:
+            role = _find_role_exact(guild, leftover) or await find_role_by_name(ctx_like, leftover)
+        return (member, role) if role else (None, None)
+    # Role ping, person typed by name (or reply)
+    if role is not None:
+        if leftover:
+            member = _find_member_by_name(guild, leftover)
+        if member is None and message.reference and message.reference.message_id:
+            member = await _replied_member(message)
+        return (member, role) if member else (None, None)
+
+    # Nothing pinged: work it out from plain words.
+    if not leftover:
+        return None, None
+    pairs = []
+    to_split = re.split(r"\s+to\s+", leftover, flags=re.I)
+    if len(to_split) >= 2:                      # "<role> to <person>"
+        pairs.append((to_split[-1], " to ".join(to_split[:-1])))
+    words = leftover.split()
+    for i in range(1, len(words)):               # "<person> <role>"
+        pairs.append((" ".join(words[:i]), " ".join(words[i:])))
+    for person_text, role_text in pairs:
+        r = _find_role_exact(guild, _clean_give_text(role_text))
+        m = _find_member_by_name(guild, person_text) if r else None
+        if m and r:
+            return m, r
+    # Reply: "give Event Host" (whole text is the role)
+    if message.reference and message.reference.message_id:
+        r = _find_role_exact(guild, leftover)
+        if r:
+            m = await _replied_member(message)
+            if m:
+                return m, r
+    return None, None
+
+
+async def _replied_member(message):
+    try:
+        ref = message.reference.resolved
+        if ref is None:
+            ref = await message.channel.fetch_message(message.reference.message_id)
+        author = getattr(ref, "author", None)
+        if author is None or author.bot:
+            return None
+        member = message.guild.get_member(author.id)
+        if member is None:
+            member = await message.guild.fetch_member(author.id)
+        return member
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException, AttributeError):
+        return None
+
+
+async def _natural_give_listener(message):
+    if message.guild is None or message.author.bot:
+        return
+    content = message.content or ""
+    if not content or content.startswith(PREFIX):
+        return
+    match = NATURAL_GIVE_RE.match(content)
+    if not match:
+        return
+
+    author = message.guild.get_member(message.author.id)
+    if author is None:
+        return
+    # Same access as +addrole: Perm 5+, special users, or the server owner.
+    if not (
+        author.id in SPECIAL_USERS
+        or author.id == message.guild.owner_id
+        or has_staff_rank(author, 5)
+    ):
+        return
+
+    try:
+        member, role = await _natural_give_parse(message, match.group(1))
+        if member is None or role is None:
+            return  # couldn't tell who/what: probably just chat
+        ctx = await bot.get_context(message, cls=GalaxyContext)
+        # Reuses all the hierarchy checks, logging and replies from +addrole.
+        await update_member_role(ctx, member, str(role.id), adding=True)
+    except Exception:
+        logger.exception("Natural-language role give failed for message %s", message.id)
+
+
+bot.add_listener(_natural_give_listener, "on_message")
 if not TOKEN:
     raise SystemExit("Galaxy Bot cannot start: DISCORD_TOKEN is missing. Add DISCORD_TOKEN=your_bot_token to the host environment or .env file, then restart.")
 
