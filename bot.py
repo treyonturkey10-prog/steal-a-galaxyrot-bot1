@@ -113,11 +113,12 @@ ROLE_IDS = {
     "senior_moderator": 1549921724743811183,
     "moderator": 1549922177673994320,
     "trial_moderator": 1558956173397327872,
+    "helper": 1576731491554037830,
 }
 
 # Six permission levels. Higher levels inherit every general staff command.
 PERM_ROLE_IDS = {
-    1: {ROLE_IDS["trial_moderator"], ROLE_IDS["moderator"]},
+    1: {ROLE_IDS["helper"], ROLE_IDS["trial_moderator"], ROLE_IDS["moderator"]},
     2: {ROLE_IDS["senior_moderator"], ROLE_IDS["head_moderator"]},
     3: {ROLE_IDS["admin"]},
     4: {ROLE_IDS["senior_admin"], ROLE_IDS["junior_admin"]},
@@ -4863,7 +4864,7 @@ async def sync_staff_strike_roles(guild, member_or_id):
 async def perms(ctx):
     """Show the staff ladder and command access."""
     role_order = {
-        1: ["trial_moderator", "moderator"],
+        1: ["helper", "trial_moderator", "moderator"],
         2: ["senior_moderator", "head_moderator"],
         3: ["admin"],
         4: ["senior_admin", "junior_admin"],
@@ -12459,19 +12460,51 @@ async def color_cmd(ctx, hex_code: str):
 
 
 # #############################################################################
-# APPLICATIONS SYSTEM — staff & helper panels (slash-command only, no auto-post)
+# #############################################################################
+# APPLICATIONS SYSTEM — staff & helper
 #
-#  /apppanel type:staff|helper   Perm 5+ posts the panel into the apps channel
-#  Apply button → modal → submission embed with Accept / Deny
-#  Accept:
-#    staff  → Trial Moderator
-#    helper → Helper
+#  /apppanel type:staff|helper   Perm 5+ posts the panel (no auto-post)
+#  Apply → bot DMs the questions one by one (Appy-style)
+#  Submit → pending channel + manager ping
+#  Accept / Deny → only Manager Team role (or special/owner)
+#    staff accept  → Trial Moderator
+#    helper accept → Helper + Staff Team
+#  Accepted / denied copies go to their channels; applicant is DMed
 # #############################################################################
 
 APP_PANEL_CHANNEL_ID = 1560359411632050237
-STAFF_TEAM_ROLE_ID = 1549922770320629903          # ping on new applications
-HELPER_ROLE_ID = 1576731491554037830
-# Trial Moderator already defined in ROLE_IDS["trial_moderator"]
+APP_PENDING_CHANNEL_ID = 1560306013238857728
+APP_ACCEPTED_CHANNEL_ID = 1560306519986409513
+APP_DENIED_CHANNEL_ID = 1560306410066153592
+MANAGER_TEAM_ROLE_ID = STAFF_APP_PING_ROLE_ID  # 1568324149791694878 — accept/deny + ping
+STAFF_TEAM_ROLE_ID = 1549922770320629903
+HELPER_ROLE_ID = ROLE_IDS["helper"]
+
+STAFF_APP_QUESTIONS = [
+    "What is your Discord username?",
+    "What is your Discord ID?",
+    "What are your strengths as staff?",
+    "What are your weaknesses as staff?",
+    "How active would you be on a scale of 1–10?",
+    "Why should we pick you for staff over others?",
+    "How would you help us grow the server?",
+    "Are you aware that if you leak something staff-only you will be demoted?",
+    "Are you aware that if you get 3 staff strikes you get demoted?",
+    "Are you aware you still must follow server rules, Roblox TOS, and Discord TOS?",
+]
+
+HELPER_APP_QUESTIONS = [
+    "What is your Discord username?",
+    "What is your Discord ID?",
+    "What are your strengths as a Helper?",
+    "What are your weaknesses as a Helper?",
+    "How active would you be on a scale of 1–10?",
+    "Why should we pick you for Helper over others?",
+    "How would you help new members and grow the community?",
+    "Are you aware Helpers do not warn, timeout, kick, or ban — only staff does that?",
+    "Are you aware you must still follow server rules, Roblox TOS, and Discord TOS?",
+    "Anything else we should know?",
+]
 
 db.execute("""CREATE TABLE IF NOT EXISTS applications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -12485,46 +12518,86 @@ db.execute("""CREATE TABLE IF NOT EXISTS applications (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     reviewed_at TEXT
 )""")
-db.execute("CREATE INDEX IF NOT EXISTS idx_apps_user ON applications(guild_id, user_id, app_type, status)")
+db.execute(
+    "CREATE INDEX IF NOT EXISTS idx_apps_user ON applications(guild_id, user_id, app_type, status)"
+)
 db.commit()
 
+# In-progress DM questionnaires: user_id -> state dict
+_active_app_sessions = {}
 
-def _app_can_review(member):
-    """Perm 5+, special users, owner, or Administrator may accept/deny."""
+
+def _app_can_post_panel(member):
     if member is None:
         return False
     return (
         getattr(member, "id", None) in SPECIAL_USERS
         or getattr(member, "id", None) == getattr(member.guild, "owner_id", None)
-        or getattr(member, "guild_permissions", None) and member.guild_permissions.administrator
+        or (getattr(member, "guild_permissions", None) and member.guild_permissions.administrator)
         or has_staff_rank(member, 5)
     )
 
 
-def _app_can_post_panel(member):
-    return _app_can_review(member)
+def _app_can_review(member):
+    """Manager Team role (or special / owner / admin) may accept or deny."""
+    if member is None:
+        return False
+    if getattr(member, "id", None) in SPECIAL_USERS:
+        return True
+    if getattr(member, "id", None) == getattr(member.guild, "owner_id", None):
+        return True
+    if getattr(member, "guild_permissions", None) and member.guild_permissions.administrator:
+        return True
+    return MANAGER_TEAM_ROLE_ID in member_role_ids(member)
 
 
 def build_staff_app_panel_embed():
     embed = discord.Embed(
-        title="GALAXY  /  STAFF APPLICATIONS",
+        title="Staff Applications",
         description=(
             "Thank you for your interest in joining the **Steal A Galacticrot** staff team.\n\n"
-            "Staff are responsible for maintaining order, enforcing server guidelines, "
-            "and setting an example for the community. This is a position of trust — "
-            "please only apply if you are prepared to take that responsibility seriously.\n\n"
-            "**Requirements**\n"
-            "• Active member of the community\n"
-            "• Clear understanding of server rules and Discord Terms of Service\n"
-            "• Mature, patient, and fair judgment under pressure\n"
-            "• Reliable availability for moderation duties\n\n"
-            "**What happens next**\n"
-            "Press **Apply** below, complete the short form, and wait for a review. "
-            "Accepted applicants receive the **Trial Moderator** role and begin under supervision.\n\n"
-            "Incomplete, low-effort, or dishonest applications will be declined without further notice."
+            "Staff are responsible for upholding server standards, handling moderation fairly, "
+            "and representing the community with maturity. Please only apply if you are prepared "
+            "to take that responsibility seriously.\n\n"
+            "Press **Apply** below. The bot will message you privately with the application questions. "
+            "Complete every question in order. You will receive confirmation once your application is submitted."
         ),
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(
+        name="Expectations",
+        value=(
+            "• Consistent activity in the server\n"
+            "• Clear understanding of the rules and Discord Terms of Service\n"
+            "• Calm, impartial judgment under pressure\n"
+            "• Reliable availability for moderation duties"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="If accepted",
+        value=(
+            "You will receive the **Trial Moderator** role and join the staff team "
+            "under supervision."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="If denied",
+        value=(
+            "You will **not** join the staff team. You may reapply at a later date "
+            "if circumstances change."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Note",
+        value=(
+            "Incomplete, low-effort, or dishonest applications will be declined "
+            "without further discussion."
+        ),
+        inline=False,
     )
     embed.set_footer(text="GALAXY  ·  STAFF APPLICATIONS  ·  Steal A Galacticrot")
     return embed
@@ -12532,130 +12605,201 @@ def build_staff_app_panel_embed():
 
 def build_helper_app_panel_embed():
     embed = discord.Embed(
-        title="GALAXY  /  HELPER APPLICATIONS",
+        title="Helper Applications",
         description=(
-            "Helpers support the community without full moderation authority.\n\n"
-            "As a Helper you will:\n"
-            "• Welcome and guide new members\n"
-            "• Answer common questions and direct people to the right channels\n"
-            "• Report rule breaks to staff when you see them\n"
-            "• Assist with events and community activity when needed\n\n"
-            "Helpers do **not** issue warnings, timeouts, kicks, or bans. "
-            "That remains staff responsibility.\n\n"
-            "**Requirements**\n"
-            "• Friendly, patient, and approachable\n"
-            "• Good knowledge of the server layout and rules\n"
-            "• Consistent presence in the community\n\n"
-            "Press **Apply** to submit your application. "
-            "Accepted applicants are given the **Helper** role automatically."
+            "Thank you for your interest in the **Helper** role.\n\n"
+            "Helpers support the community by guiding members and assisting day-to-day activity. "
+            "This is not a moderation position. Helpers do not issue warnings, timeouts, kicks, or bans.\n\n"
+            "Press **Apply** below. The bot will message you privately with the application questions. "
+            "Complete every question in order. You will receive confirmation once your application is submitted."
         ),
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(
+        name="Responsibilities",
+        value=(
+            "• Welcome and assist new members\n"
+            "• Answer common questions and direct members to the correct channels\n"
+            "• Report rule violations to staff when necessary\n"
+            "• Support events and general community activity when asked"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Expectations",
+        value=(
+            "• Patient, clear communication\n"
+            "• Solid knowledge of the server layout and rules\n"
+            "• Consistent presence in the community"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="If accepted",
+        value=(
+            "You will receive the **Helper** role and the **Staff Team** role."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="If denied",
+        value=(
+            "You will **not** join the helper or staff team. You may reapply at a later date "
+            "if circumstances change."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Note",
+        value=(
+            "Incomplete or low-effort applications will be declined. "
+            "Answer honestly and thoroughly."
+        ),
+        inline=False,
     )
     embed.set_footer(text="GALAXY  ·  HELPER APPLICATIONS  ·  Steal A Galacticrot")
     return embed
 
 
-class StaffApplicationModal(discord.ui.Modal, title="Staff Application"):
-    experience = discord.ui.TextInput(
-        label="Previous moderation / staff experience",
-        style=discord.TextStyle.paragraph,
-        placeholder="Servers, roles held, what you learned…",
-        required=True,
-        max_length=800,
-    )
-    why = discord.ui.TextInput(
-        label="Why do you want to join staff?",
-        style=discord.TextStyle.paragraph,
-        placeholder="What motivates you to moderate here?",
-        required=True,
-        max_length=800,
-    )
-    scenario = discord.ui.TextInput(
-        label="How would you handle a heated argument in chat?",
-        style=discord.TextStyle.paragraph,
-        placeholder="Describe your approach step by step.",
-        required=True,
-        max_length=800,
-    )
-    availability = discord.ui.TextInput(
-        label="Typical availability (timezone + hours)",
-        style=discord.TextStyle.short,
-        placeholder="e.g. EST, evenings and weekends",
-        required=True,
-        max_length=120,
-    )
-    extra = discord.ui.TextInput(
-        label="Anything else we should know?",
-        style=discord.TextStyle.paragraph,
-        placeholder="Optional",
-        required=False,
-        max_length=500,
-    )
 
-    async def on_submit(self, interaction: discord.Interaction):
-        await _submit_application(
-            interaction,
-            app_type="staff",
-            answers={
-                "Experience": str(self.experience.value).strip(),
-                "Why staff": str(self.why.value).strip(),
-                "Scenario": str(self.scenario.value).strip(),
-                "Availability": str(self.availability.value).strip(),
-                "Additional notes": str(self.extra.value or "").strip() or "—",
-            },
+def _app_questions(app_type):
+    return STAFF_APP_QUESTIONS if app_type == "staff" else HELPER_APP_QUESTIONS
+
+
+async def _dm_app_question(user, session):
+    """Send the current question (or finish) to the applicant via DM."""
+    questions = session["questions"]
+    idx = session["index"]
+    total = len(questions)
+    if idx >= total:
+        return await _finish_app_session(user, session)
+
+    q = questions[idx]
+    embed = discord.Embed(
+        title=f"{session['app_type'].title()} Applications",
+        description=(
+            f"**{idx + 1}/{total}.** {q}\n\n"
+            "Reply to this DM with your answer.\n"
+            "Type `cancel` anytime to stop."
+        ),
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text="GALAXY  ·  APPLICATIONS")
+    try:
+        await user.send(embed=embed)
+        return True
+    except (discord.Forbidden, discord.HTTPException):
+        _active_app_sessions.pop(user.id, None)
+        return False
+
+
+async def _finish_app_session(user, session):
+    """All questions answered — post to pending and confirm to the user."""
+    _active_app_sessions.pop(user.id, None)
+    guild = bot.get_guild(session["guild_id"])
+    if guild is None:
+        try:
+            await user.send("Couldn’t find the server anymore. Tell staff your answers were lost.")
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        return False
+
+    answers = {}
+    questions = session["questions"]
+    for i, ans in enumerate(session["answers"]):
+        label = questions[i] if i < len(questions) else f"Q{i + 1}"
+        # Keep field names short for embeds
+        short = label if len(label) <= 250 else label[:247] + "..."
+        answers[f"{i + 1}. {short}"] = ans
+
+    answers_json = json.dumps(answers, ensure_ascii=False)
+    app_type = session["app_type"]
+    cursor = db.execute(
+        "INSERT INTO applications(guild_id, user_id, app_type, answers, status) VALUES(?,?,?,?, 'pending')",
+        (guild.id, user.id, app_type, answers_json),
+    )
+    db.commit()
+    app_id = cursor.lastrowid
+
+    pending = await fetch_guild_text_channel(guild, APP_PENDING_CHANNEL_ID)
+    if pending is None or not hasattr(pending, "send"):
+        try:
+            await user.send(
+                "Your answers were saved but the pending channel is unavailable. "
+                "Please contact staff with your application ID: "
+                f"**#{app_id}**."
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        return False
+
+    title = "STAFF APPLICATION" if app_type == "staff" else "HELPER APPLICATION"
+    embed = discord.Embed(
+        title=f"GALAXY  /  {title}",
+        description=f"From <@{user.id}> (`{user.id}`)",
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    try:
+        embed.set_thumbnail(url=user.display_avatar.url)
+    except Exception:
+        pass
+    for name, value in answers.items():
+        embed.add_field(
+            name=name[:256],
+            value=discord.utils.escape_mentions(str(value))[:1024] or "—",
+            inline=False,
         )
+    embed.set_footer(text=f"GALAXY  ·  APPLICATION #{app_id}  ·  PENDING")
 
-
-class HelperApplicationModal(discord.ui.Modal, title="Helper Application"):
-    why = discord.ui.TextInput(
-        label="Why do you want to be a Helper?",
-        style=discord.TextStyle.paragraph,
-        placeholder="What draws you to helping the community?",
-        required=True,
-        max_length=800,
-    )
-    strengths = discord.ui.TextInput(
-        label="What makes you a good fit?",
-        style=discord.TextStyle.paragraph,
-        placeholder="Communication, patience, knowledge of the server…",
-        required=True,
-        max_length=800,
-    )
-    activity = discord.ui.TextInput(
-        label="How active are you here?",
-        style=discord.TextStyle.short,
-        placeholder="e.g. daily, several times a week",
-        required=True,
-        max_length=120,
-    )
-    extra = discord.ui.TextInput(
-        label="Anything else?",
-        style=discord.TextStyle.paragraph,
-        placeholder="Optional",
-        required=False,
-        max_length=500,
-    )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await _submit_application(
-            interaction,
-            app_type="helper",
-            answers={
-                "Why Helper": str(self.why.value).strip(),
-                "Strengths": str(self.strengths.value).strip(),
-                "Activity": str(self.activity.value).strip(),
-                "Additional notes": str(self.extra.value or "").strip() or "—",
-            },
+    ping = f"<@&{MANAGER_TEAM_ROLE_ID}>"
+    allowed = discord.AllowedMentions(roles=[discord.Object(id=MANAGER_TEAM_ROLE_ID)])
+    try:
+        msg = await pending.send(
+            content=(
+                f"{ping} — new **{app_type}** application from <@{user.id}>. "
+                f"Review with the buttons below."
+            ),
+            embed=embed,
+            view=ApplicationReviewView(),
+            allowed_mentions=allowed,
         )
+    except (discord.Forbidden, discord.HTTPException):
+        logger.exception("Failed to post application #%s to pending", app_id)
+        try:
+            await user.send(
+                f"Couldn’t post your application to the review channel. "
+                f"Tell staff — application ID **#{app_id}**."
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        return False
+
+    db.execute("UPDATE applications SET message_id=? WHERE id=?", (msg.id, app_id))
+    db.commit()
+
+    try:
+        await user.send(embed=build_galaxy_embed(
+            "Your application has been submitted.\n"
+            "You’ll get a DM here when it’s accepted or denied — sit tight.",
+            title="GALAXY  /  APPLICATION SUBMITTED",
+            color=SUCCESS_COLOR,
+            footer="GALAXY  ·  APPLICATIONS",
+        ))
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    return True
 
 
 async def _open_application_modal(interaction: discord.Interaction, app_type: str):
+    """Start a DM questionnaire after the Apply button is pressed."""
     if app_type not in ("staff", "helper"):
-        return await interaction.response.send_message("This panel is misconfigured.", ephemeral=True)
+        return await interaction.response.send_message("This panel is broken. Tell staff.", ephemeral=True)
     if interaction.guild is None or not isinstance(interaction.user, discord.Member):
         return await interaction.response.send_message(
-            "Applications must be submitted inside the server.", ephemeral=True
+            "Applications have to be started from inside the server.", ephemeral=True
         )
 
     existing = db.execute(
@@ -12664,7 +12808,7 @@ async def _open_application_modal(interaction: discord.Interaction, app_type: st
     ).fetchone()
     if existing:
         return await interaction.response.send_message(
-            "You already have a pending application of this type. Please wait for a decision.",
+            "You already have a pending application of this type. Wait for a decision.",
             ephemeral=True,
         )
 
@@ -12676,13 +12820,52 @@ async def _open_application_modal(interaction: discord.Interaction, app_type: st
             ephemeral=True,
         )
 
-    modal = StaffApplicationModal() if app_type == "staff" else HelperApplicationModal()
-    await interaction.response.send_modal(modal)
+    if interaction.user.id in _active_app_sessions:
+        return await interaction.response.send_message(
+            "You already have an application in progress in your DMs. "
+            "Finish it or type `cancel` there first.",
+            ephemeral=True,
+        )
+
+    # Open / verify DM before claiming the session
+    try:
+        await interaction.user.send(
+            embed=build_galaxy_embed(
+                f"Starting your **{app_type}** application.\n"
+                f"I’ll ask **{len(_app_questions(app_type))}** questions one at a time. "
+                f"Reply in this DM. Type `cancel` to stop anytime.",
+                title="GALAXY  /  APPLICATION",
+                color=GALAXY_ACCENT,
+                footer="GALAXY  ·  APPLICATIONS",
+            )
+        )
+    except (discord.Forbidden, discord.HTTPException):
+        return await interaction.response.send_message(
+            "I can’t DM you. Open your DMs (Privacy Settings → allow server members / messages from bots) and try again.",
+            ephemeral=True,
+        )
+
+    session = {
+        "guild_id": interaction.guild.id,
+        "app_type": app_type,
+        "questions": list(_app_questions(app_type)),
+        "answers": [],
+        "index": 0,
+    }
+    _active_app_sessions[interaction.user.id] = session
+    await interaction.response.send_message(
+        "Check your DMs — the application questions are there.",
+        ephemeral=True,
+    )
+    ok = await _dm_app_question(interaction.user, session)
+    if not ok:
+        await interaction.followup.send(
+            "Couldn’t send the first question. Check your DMs and try again.",
+            ephemeral=True,
+        )
 
 
 class StaffAppPanelView(discord.ui.View):
-    """Persistent Apply button for the staff applications panel."""
-
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -12695,8 +12878,6 @@ class StaffAppPanelView(discord.ui.View):
 
 
 class HelperAppPanelView(discord.ui.View):
-    """Persistent Apply button for the helper applications panel."""
-
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -12708,9 +12889,43 @@ class HelperAppPanelView(discord.ui.View):
         await _open_application_modal(interaction, "helper")
 
 
-class ApplicationReviewView(discord.ui.View):
-    """Accept / Deny under each submitted application. Persistent."""
+async def _repost_app_decision(guild, *, app_id, app_type, user_id, answers_json, status, reviewer, roles_note):
+    """Send a copy of the application to the accepted or denied channel."""
+    channel_id = APP_ACCEPTED_CHANNEL_ID if status == "accepted" else APP_DENIED_CHANNEL_ID
+    channel = await fetch_guild_text_channel(guild, channel_id)
+    if channel is None or not hasattr(channel, "send"):
+        return
+    try:
+        answers = json.loads(answers_json) if answers_json else {}
+    except (TypeError, json.JSONDecodeError):
+        answers = {"Raw": str(answers_json)[:1000]}
+    title = "STAFF APPLICATION" if app_type == "staff" else "HELPER APPLICATION"
+    color = SUCCESS_COLOR if status == "accepted" else ERROR_COLOR
+    embed = discord.Embed(
+        title=f"GALAXY  /  {title} · {status.upper()}",
+        description=f"Applicant: <@{user_id}> (`{user_id}`)",
+        color=color,
+        timestamp=discord.utils.utcnow(),
+    )
+    for name, value in list(answers.items())[:15]:
+        embed.add_field(
+            name=str(name)[:256],
+            value=discord.utils.escape_mentions(str(value))[:1024] or "—",
+            inline=False,
+        )
+    embed.add_field(
+        name="Decision",
+        value=f"**{status.title()}** by {reviewer.mention}\n{roles_note}",
+        inline=False,
+    )
+    embed.set_footer(text=f"GALAXY  ·  APPLICATION #{app_id}")
+    try:
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException):
+        logger.exception("Could not post %s application #%s", status, app_id)
 
+
+class ApplicationReviewView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -12720,28 +12935,36 @@ class ApplicationReviewView(discord.ui.View):
             return None
         if not _app_can_review(interaction.user):
             await interaction.response.send_message(
-                "Only senior staff (Perm 5+) can review applications.",
+                "Only the **Manager Team** can accept or deny applications.",
                 ephemeral=True,
             )
             return None
         row = db.execute(
-            "SELECT id, user_id, app_type, status FROM applications "
+            "SELECT id, user_id, app_type, status, answers FROM applications "
             "WHERE guild_id=? AND message_id=?",
             (interaction.guild.id, interaction.message.id),
         ).fetchone()
         if row is None:
-            await interaction.response.send_message("This application record was not found.", ephemeral=True)
+            await interaction.response.send_message("Application record not found.", ephemeral=True)
             return None
-        app_id, user_id, app_type, status = row
+        app_id, user_id, app_type, status, answers = row
         if status != "pending":
             await interaction.response.send_message(
-                f"This application has already been **{status}**.",
+                f"This application was already **{status}**.",
                 ephemeral=True,
             )
             return None
-        return {"id": int(app_id), "user_id": int(user_id), "app_type": app_type}
+        return {
+            "id": int(app_id),
+            "user_id": int(user_id),
+            "app_type": app_type,
+            "answers": answers or "{}",
+        }
 
-    @discord.ui.button(label="Accept", emoji="✅", style=discord.ButtonStyle.success, custom_id="galaxy_app:accept")
+    @discord.ui.button(
+        label="Accept", emoji="✅", style=discord.ButtonStyle.success,
+        custom_id="galaxy_app:accept",
+    )
     async def accept_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         data = await self._load(interaction)
         if data is None:
@@ -12755,42 +12978,57 @@ class ApplicationReviewView(discord.ui.View):
             except (discord.NotFound, discord.HTTPException):
                 member = None
 
-        role_id = ROLE_IDS["trial_moderator"] if data["app_type"] == "staff" else HELPER_ROLE_ID
-        role = guild.get_role(role_id)
-        role_label = "Trial Moderator" if data["app_type"] == "staff" else "Helper"
+        roles_to_add = []
+        if data["app_type"] == "staff":
+            role = guild.get_role(ROLE_IDS["trial_moderator"])
+            if role:
+                roles_to_add.append(role)
+            role_label = "Trial Moderator"
+        else:
+            helper = guild.get_role(HELPER_ROLE_ID)
+            staff_team = guild.get_role(STAFF_TEAM_ROLE_ID)
+            if helper:
+                roles_to_add.append(helper)
+            if staff_team:
+                roles_to_add.append(staff_team)
+            role_label = "Helper + Staff Team"
+
         role_ok = False
         role_error = None
         if member is None:
-            role_error = "Member is no longer in the server — role could not be assigned."
-        elif role is None:
-            role_error = f"Role ID `{role_id}` is missing from the server."
+            role_error = "Member left the server — roles not assigned."
+        elif not roles_to_add:
+            role_error = "Target role(s) missing from the server."
         else:
             try:
-                await member.add_roles(role, reason=f"Application accepted by {interaction.user}")
+                await member.add_roles(
+                    *roles_to_add,
+                    reason=f"{data['app_type']} application accepted by {interaction.user}",
+                )
                 role_ok = True
             except discord.Forbidden:
-                role_error = "I lack permission or hierarchy to assign that role."
+                role_error = "Missing permission / role hierarchy to assign the role(s)."
             except discord.HTTPException:
                 role_error = "Discord rejected the role assignment."
 
         db.execute(
-            "UPDATE applications SET status='accepted', reviewer_id=?, reviewed_at=CURRENT_TIMESTAMP "
-            "WHERE id=?",
+            "UPDATE applications SET status='accepted', reviewer_id=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
             (interaction.user.id, data["id"]),
         )
         db.commit()
 
-        # Update the application embed
+        roles_note = (
+            f"Roles: **{role_label}** · assigned."
+            if role_ok
+            else f"Roles: **{role_label}** · not assigned — {role_error}"
+        )
+
         try:
             embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed()
             embed.color = SUCCESS_COLOR
             embed.add_field(
                 name="Decision",
-                value=(
-                    f"**Accepted** by {interaction.user.mention}\n"
-                    f"Role: **{role_label}** · "
-                    + ("assigned successfully." if role_ok else f"not assigned — {role_error}")
-                ),
+                value=f"**Accepted** by {interaction.user.mention}\n{roles_note}",
                 inline=False,
             )
             embed.set_footer(text=f"GALAXY  ·  APPLICATION #{data['id']}  ·  ACCEPTED")
@@ -12798,15 +13036,27 @@ class ApplicationReviewView(discord.ui.View):
         except (discord.Forbidden, discord.HTTPException):
             logger.exception("Could not edit accepted application message")
 
-        # Notify the applicant
+        await _repost_app_decision(
+            guild,
+            app_id=data["id"],
+            app_type=data["app_type"],
+            user_id=data["user_id"],
+            answers_json=data["answers"],
+            status="accepted",
+            reviewer=interaction.user,
+            roles_note=roles_note,
+        )
+
         if member is not None:
             try:
                 note = (
-                    f"Your **{data['app_type']}** application has been **accepted**.\n"
-                    f"You have been given the **{role_label}** role."
-                    if role_ok else
-                    f"Your **{data['app_type']}** application has been **accepted**.\n"
-                    f"Please contact staff — the **{role_label}** role could not be assigned automatically."
+                    f"Your **{data['app_type']}** application was **accepted**.\n"
+                    f"You received: **{role_label}**."
+                    if role_ok
+                    else (
+                        f"Your **{data['app_type']}** application was **accepted**.\n"
+                        f"Staff still need to hand you **{role_label}** manually."
+                    )
                 )
                 await member.send(embed=build_galaxy_embed(
                     note,
@@ -12818,8 +13068,8 @@ class ApplicationReviewView(discord.ui.View):
                 pass
 
         await interaction.followup.send(
-            f"Accepted application **#{data['id']}**."
-            + (" Role assigned." if role_ok else f" Role issue: {role_error}"),
+            f"Accepted **#{data['id']}**."
+            + (" Roles assigned." if role_ok else f" Role issue: {role_error}"),
             ephemeral=True,
         )
         asyncio.create_task(send_mod_log(
@@ -12828,10 +13078,13 @@ class ApplicationReviewView(discord.ui.View):
             f"Type: {data['app_type']}\n"
             f"Applicant: <@{data['user_id']}> (`{data['user_id']}`)\n"
             f"Reviewer: {interaction.user} (`{interaction.user.id}`)\n"
-            f"Role: {role_label} · {'OK' if role_ok else role_error}",
+            f"{roles_note}",
         ))
 
-    @discord.ui.button(label="Deny", emoji="✖️", style=discord.ButtonStyle.danger, custom_id="galaxy_app:deny")
+    @discord.ui.button(
+        label="Deny", emoji="✖️", style=discord.ButtonStyle.danger,
+        custom_id="galaxy_app:deny",
+    )
     async def deny_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         data = await self._load(interaction)
         if data is None:
@@ -12840,8 +13093,7 @@ class ApplicationReviewView(discord.ui.View):
         guild = interaction.guild
 
         db.execute(
-            "UPDATE applications SET status='denied', reviewer_id=?, reviewed_at=CURRENT_TIMESTAMP "
-            "WHERE id=?",
+            "UPDATE applications SET status='denied', reviewer_id=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=?",
             (interaction.user.id, data["id"]),
         )
         db.commit()
@@ -12859,12 +13111,23 @@ class ApplicationReviewView(discord.ui.View):
         except (discord.Forbidden, discord.HTTPException):
             logger.exception("Could not edit denied application message")
 
+        await _repost_app_decision(
+            guild,
+            app_id=data["id"],
+            app_type=data["app_type"],
+            user_id=data["user_id"],
+            answers_json=data["answers"],
+            status="denied",
+            reviewer=interaction.user,
+            roles_note="No roles assigned.",
+        )
+
         member = guild.get_member(data["user_id"])
         if member is not None:
             try:
                 await member.send(embed=build_galaxy_embed(
-                    f"Your **{data['app_type']}** application was **not accepted** at this time.\n"
-                    "You may apply again in the future if requirements change or your situation improves.",
+                    f"Your **{data['app_type']}** application was **denied**.\n"
+                    "You can apply again later if things change.",
                     title="GALAXY  /  APPLICATION DENIED",
                     color=ERROR_COLOR,
                     footer="GALAXY  ·  APPLICATIONS",
@@ -12872,7 +13135,7 @@ class ApplicationReviewView(discord.ui.View):
             except (discord.Forbidden, discord.HTTPException):
                 pass
 
-        await interaction.followup.send(f"Denied application **#{data['id']}**.", ephemeral=True)
+        await interaction.followup.send(f"Denied **#{data['id']}**.", ephemeral=True)
         asyncio.create_task(send_mod_log(
             guild,
             f"✖️ **Application denied**\n"
@@ -12880,69 +13143,6 @@ class ApplicationReviewView(discord.ui.View):
             f"Applicant: <@{data['user_id']}> (`{data['user_id']}`)\n"
             f"Reviewer: {interaction.user} (`{interaction.user.id}`)",
         ))
-
-
-async def _submit_application(interaction: discord.Interaction, *, app_type: str, answers: dict):
-    guild = interaction.guild
-    if guild is None or not isinstance(interaction.user, discord.Member):
-        return await interaction.response.send_message("Applications must be submitted inside the server.", ephemeral=True)
-
-    channel = await fetch_guild_text_channel(guild, APP_PANEL_CHANNEL_ID)
-    if channel is None or not hasattr(channel, "send"):
-        return await interaction.response.send_message(
-            "The applications channel is unavailable. Please contact staff.",
-            ephemeral=True,
-        )
-
-    answers_json = json.dumps(answers, ensure_ascii=False)
-    cursor = db.execute(
-        "INSERT INTO applications(guild_id, user_id, app_type, answers, status) VALUES(?,?,?,?, 'pending')",
-        (guild.id, interaction.user.id, app_type, answers_json),
-    )
-    db.commit()
-    app_id = cursor.lastrowid
-
-    title = "STAFF APPLICATION" if app_type == "staff" else "HELPER APPLICATION"
-    embed = discord.Embed(
-        title=f"GALAXY  /  {title}",
-        description=f"Submitted by {interaction.user.mention} (`{interaction.user.id}`)",
-        color=GALAXY_ACCENT,
-        timestamp=discord.utils.utcnow(),
-    )
-    embed.set_thumbnail(url=interaction.user.display_avatar.url)
-    for name, value in answers.items():
-        embed.add_field(
-            name=name,
-            value=discord.utils.escape_mentions(value)[:1024] or "—",
-            inline=False,
-        )
-    embed.set_footer(text=f"GALAXY  ·  APPLICATION #{app_id}  ·  PENDING REVIEW")
-
-    ping = f"<@&{STAFF_TEAM_ROLE_ID}>"
-    allowed = discord.AllowedMentions(roles=[discord.Object(id=STAFF_TEAM_ROLE_ID)])
-    try:
-        msg = await channel.send(
-            content=f"{ping} — new **{app_type}** application from {interaction.user.mention}",
-            embed=embed,
-            view=ApplicationReviewView(),
-            allowed_mentions=allowed,
-        )
-    except (discord.Forbidden, discord.HTTPException):
-        logger.exception("Failed to post application #%s", app_id)
-        db.execute("DELETE FROM applications WHERE id=?", (app_id,))
-        db.commit()
-        return await interaction.response.send_message(
-            "Your answers were saved but the bot could not post them to the review channel. Please tell staff.",
-            ephemeral=True,
-        )
-
-    db.execute("UPDATE applications SET message_id=? WHERE id=?", (msg.id, app_id))
-    db.commit()
-
-    await interaction.response.send_message(
-        f"Your **{app_type}** application has been submitted for review. You will be notified of the decision.",
-        ephemeral=True,
-    )
 
 
 @bot.tree.command(
@@ -12958,11 +13158,11 @@ async def _submit_application(interaction: discord.Interaction, *, app_type: str
 async def apppanel_slash(interaction: discord.Interaction, app_type: discord.app_commands.Choice[str]):
     if interaction.guild is None or not isinstance(interaction.user, discord.Member):
         return await interaction.response.send_message(
-            "This command can only be used inside the server.", ephemeral=True
+            "Server only.", ephemeral=True
         )
     if not _app_can_post_panel(interaction.user):
         return await interaction.response.send_message(
-            "Only senior staff (Perm 5+) can post application panels.",
+            "Only senior staff can post application panels.",
             ephemeral=True,
         )
 
@@ -12970,12 +13170,12 @@ async def apppanel_slash(interaction: discord.Interaction, app_type: discord.app
     channel = await fetch_guild_text_channel(interaction.guild, APP_PANEL_CHANNEL_ID)
     if channel is None or not hasattr(channel, "send"):
         return await interaction.response.send_message(
-            "Applications channel is missing or inaccessible.", ephemeral=True
+            "Applications panel channel is missing or inaccessible.", ephemeral=True
         )
     me_perms = channel.permissions_for(interaction.guild.me)
     if not (me_perms.view_channel and me_perms.send_messages and me_perms.embed_links):
         return await interaction.response.send_message(
-            "I need View Channel, Send Messages, and Embed Links in the applications channel.",
+            "I need View Channel, Send Messages, and Embed Links in the panel channel.",
             ephemeral=True,
         )
 
@@ -12991,11 +13191,11 @@ async def apppanel_slash(interaction: discord.Interaction, app_type: discord.app
     except (discord.Forbidden, discord.HTTPException):
         logger.exception("Failed to post %s application panel", kind)
         return await interaction.response.send_message(
-            "Discord blocked posting the panel. Check my permissions.", ephemeral=True
+            "Discord blocked posting the panel.", ephemeral=True
         )
 
     await interaction.response.send_message(
-        f"**{kind.title()}** application panel posted in <#{APP_PANEL_CHANNEL_ID}>.",
+        f"**{kind.title()}** panel posted in <#{APP_PANEL_CHANNEL_ID}>.",
         ephemeral=True,
     )
     asyncio.create_task(send_mod_log(
@@ -13005,6 +13205,38 @@ async def apppanel_slash(interaction: discord.Interaction, app_type: discord.app
         f"By: {interaction.user} (`{interaction.user.id}`)\n"
         f"Channel: <#{APP_PANEL_CHANNEL_ID}>",
     ))
+
+
+@bot.listen("on_message")
+async def _application_dm_listener(message):
+    """Collect answers for in-progress DM applications."""
+    if message.guild is not None or message.author.bot:
+        return
+    session = _active_app_sessions.get(message.author.id)
+    if session is None:
+        return
+
+    content = (message.content or "").strip()
+    if not content:
+        return
+    if content.lower() in {"cancel", "stop", "quit", "exit"}:
+        _active_app_sessions.pop(message.author.id, None)
+        try:
+            await message.channel.send(embed=build_galaxy_embed(
+                "Application cancelled. You can start again from the panel anytime.",
+                title="GALAXY  /  APPLICATION",
+                color=WARN_COLOR,
+                footer="GALAXY  ·  APPLICATIONS",
+            ))
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        return
+
+    if len(content) > 1000:
+        content = content[:1000]
+    session["answers"].append(content)
+    session["index"] += 1
+    await _dm_app_question(message.author, session)
 
 
 async def _applications_on_ready():
@@ -13018,7 +13250,6 @@ async def _applications_on_ready():
 
 
 bot.add_listener(_applications_on_ready, "on_ready")
-
 
 
 if not TOKEN:
