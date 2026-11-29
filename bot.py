@@ -8665,13 +8665,14 @@ bot.add_listener(_auto_delete_invocation, "on_command")
 # #############################################################################
 PARTNERSHIP_PANEL_CHANNEL_ID = 1574966383383683134
 PARTNERSHIP_PANEL_KEY = "partnership_requirements"
-PARTNERSHIP_PANEL_TITLE = "partnership requirements"
-PARTNERSHIP_PANEL_LINES = (
-    "0-50: we ping: nothing you ping: @everyone",
-    "50-100: we ping: nothing you ping: @everyone",
-    "150-250: we ping: @here you ping: @everyone",
-    "250-350: we ping: @here you ping: @everyone",
-    "400+: we ping: @everyone you ping: @everyone",
+PARTNERSHIP_PANEL_TITLE = "__# Partnership Requirements__"
+# (emoji, member range, what WE ping, what YOU ping) — edit these, then restart.
+PARTNERSHIP_TIERS = (
+    ("🌌", "0-50", "nothing", "@everyone"),
+    ("⭐", "50-100", "nothing", "@everyone"),
+    ("🪐", "150-250", "@here", "@everyone"),
+    ("☄️", "250-350", "@here", "@everyone"),
+    ("💎", "400+", "@everyone", "@everyone"),
 )
 
 db.execute("""CREATE TABLE IF NOT EXISTS panel_messages (
@@ -8688,10 +8689,13 @@ def build_partnership_panel_embed():
     # Plain mentions inside an embed never ping anyone, so this text is safe.
     embed = discord.Embed(
         title=PARTNERSHIP_PANEL_TITLE,
-        description="\n\n".join(PARTNERSHIP_PANEL_LINES),
+        description="\n\n".join(
+            f"{emoji} **{size}**\nWe ping: {we_ping}\nYou ping: {you_ping}"
+            for emoji, size, we_ping, you_ping in PARTNERSHIP_TIERS
+        ),
         color=GALAXY_ACCENT,
     )
-    embed.set_footer(text="GALAXY  ·  PARTNERSHIPS")
+    embed.set_footer(text="Steal A Galacticrot")
     return embed
 
 
@@ -8699,12 +8703,15 @@ def _partnership_panel_matches(message, embed):
     if not message.embeds:
         return False
     current = message.embeds[0]
+    cur_fields = [(f.name, f.value, bool(f.inline)) for f in current.fields]
+    new_fields = [(f.name, f.value, bool(f.inline)) for f in embed.fields]
     return (
         (current.title or "") == (embed.title or "")
         and (current.description or "") == (embed.description or "")
         and ((current.footer.text if current.footer else "") or "")
         == ((embed.footer.text if embed.footer else "") or "")
         and current.color == embed.color
+        and cur_fields == new_fields
     )
 
 
