@@ -1,4 +1,4 @@
-import os
+]import os
 import json
 import time
 import sqlite3
@@ -1863,6 +1863,66 @@ async def send_mod_log(guild, text):
     except discord.HTTPException as exc:
         logger.exception("Discord rejected a log message in channel %s: %s", channel_id, exc)
     return False
+
+
+async def dm_mod_action(target, *, action, moderator, reason=None, guild=None,
+                        case_id=None, duration=None, color=None, note=None):
+    """DM a user about a moderation action taken against them.
+
+    Shows what was issued, who issued it and the reason. Never raises: returns
+    the sent message on success, or None if their DMs are closed / they can't be
+    reached. Callers can delete the returned message if the action then fails.
+    """
+    try:
+        user = target
+        if not hasattr(user, "send"):  # discord.Object / raw id
+            user = await bot.fetch_user(target.id)
+        server_name = getattr(guild, "name", None) or "the server"
+        embed = discord.Embed(
+            title=f"{action}",
+            description=f"A moderation action was taken against you in **{discord.utils.escape_markdown(server_name)}**.",
+            color=color or WARN_COLOR,
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.add_field(name="Action", value=f"**{action}**", inline=True)
+        if duration:
+            embed.add_field(name="Duration", value=f"**{duration}**", inline=True)
+        if case_id is not None:
+            embed.add_field(name="Case", value=f"`#{case_id}`", inline=True)
+        mod_name = getattr(moderator, "display_name", None) or str(moderator)
+        mod_id = getattr(moderator, "id", None)
+        embed.add_field(
+            name="Issued by",
+            value=f"{discord.utils.escape_markdown(mod_name)}" + (f" (`{mod_id}`)" if mod_id else ""),
+            inline=True,
+        )
+        safe_reason = discord.utils.escape_markdown(
+            discord.utils.escape_mentions(str(reason or "No reason provided"))
+        )
+        embed.add_field(name="Reason", value=safe_reason[:1024], inline=False)
+        if note:
+            embed.add_field(name="Note", value=str(note)[:1024], inline=False)
+        embed.set_footer(text="Steal A Galacticrot  ·  moderation")
+        return await user.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException, discord.NotFound):
+        return None
+    except Exception:
+        logger.exception("Unexpected error while DMing moderation notice")
+        return None
+
+
+def dm_status_field(dm_msg):
+    """Extra-field tuple for the staff panel showing whether the DM went out."""
+    return ("User notified", "✅ DM sent" if dm_msg else "⚠️ Couldn't DM (DMs closed)", True)
+
+
+async def _undo_dm(dm_msg):
+    """Remove a pre-sent DM when the action it announced ended up failing."""
+    if dm_msg:
+        try:
+            await dm_msg.delete()
+        except (discord.HTTPException, discord.Forbidden):
+            pass
 
 
 async def send_strike_log(guild, text):
@@ -4863,13 +4923,16 @@ async def warn(ctx, member: FlexibleMember, *, reason="No reason provided"):
         "SELECT COUNT(*) FROM warnings WHERE guild_id=? AND user_id=?",
         (ctx.guild.id, member.id),
     ).fetchone()[0]
+    dm_msg = await dm_mod_action(member, action="Warning", moderator=ctx.author, reason=reason,
+                                 guild=ctx.guild, case_id=sanction_id,
+                                 note=f"You now have {warn_count} active warning(s).")
     panel = build_mod_action_embed(
         action_title="Warning issued",
         member_display=f"{member.mention}\n`{member.id}`",
         reason=reason,
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
         case_id=sanction_id,
-        extra_fields=[("Active warnings", f"`{warn_count}`", True)],
+        extra_fields=[("Active warnings", f"`{warn_count}`", True), dm_status_field(dm_msg)],
         color=WARN_COLOR,
         thumbnail_url=getattr(member.display_avatar, "url", None),
     )
@@ -4928,11 +4991,15 @@ async def clearwarns(ctx, member: FlexibleMember):
         )
     db.execute("DELETE FROM warnings WHERE guild_id=? AND user_id=?", (ctx.guild.id, member.id))
     db.commit()
+    dm_msg = await dm_mod_action(member, action="Warnings cleared", moderator=ctx.author,
+                                 reason=f"Cleared {len(warning_ids)} warning(s) from your record.",
+                                 guild=ctx.guild, color=SUCCESS_COLOR)
     panel = build_mod_action_embed(
         action_title="GALAXY  /  WARNINGS CLEARED",
         member_display=f"{member.mention}\n`{member.id}`",
         reason=f"Cleared {len(warning_ids)} warning(s) and matching sanction history.",
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
+        extra_fields=[dm_status_field(dm_msg)],
         color=SUCCESS_COLOR,
     )
     await ctx.send(embed=panel)
@@ -4967,6 +5034,9 @@ async def staff_strike(ctx, member: FlexibleMember, *, reason="No reason provide
     # apply strike-1 / strike-2 / strike-3 roles to match the new count
     await sync_staff_strike_roles(ctx.guild, member)
     issued_at = discord.utils.utcnow()
+    dm_msg = await dm_mod_action(member, action="Staff strike", moderator=ctx.author, reason=reason,
+                                 guild=ctx.guild, case_id=strike_id,
+                                 note=f"You now have {strike_count} active staff strike(s).")
 
     response = discord.Embed(
         title="STAFF RECORD  /  STRIKE ISSUED",
@@ -4978,6 +5048,7 @@ async def staff_strike(ctx, member: FlexibleMember, *, reason="No reason provide
     response.add_field(name="Strike ID", value=f"`#{strike_id}`", inline=True)
     response.add_field(name="Active strikes", value=f"`{strike_count}`", inline=True)
     response.add_field(name="Issued by", value=ctx.author.mention, inline=True)
+    response.add_field(name="User notified", value="✅ DM sent" if dm_msg else "⚠️ Couldn’t DM (DMs closed)", inline=True)
     response.add_field(name="Reason", value=discord.utils.escape_markdown(discord.utils.escape_mentions(reason)), inline=False)
     response.add_field(name="Recorded", value=f"<t:{int(issued_at.timestamp())}:F>  ·  <t:{int(issued_at.timestamp())}:R>", inline=False)
     response.set_footer(text="GALAXY  ·  STAFF RECORDS")
@@ -5238,13 +5309,15 @@ async def tempmute(ctx, member: FlexibleMember, duration: str, *, reason="No rea
         return await ctx.send(f"❌ Discord couldn't apply the timeout (HTTP error {exc.status}). Please try again.")
     sanction_id = record_sanction(ctx.guild.id, member.id, ctx.author.id, "Timeout", reason,
                                   details=f"Duration: {duration_label}")
+    dm_msg = await dm_mod_action(member, action="Timeout (mute)", moderator=ctx.author, reason=reason,
+                                 guild=ctx.guild, case_id=sanction_id, duration=duration_label)
     panel = build_mod_action_embed(
         action_title="Timeout applied",
         member_display=f"{member.mention}\n`{member.id}`",
         reason=reason,
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
         case_id=sanction_id,
-        extra_fields=[("Duration", f"**{duration_label}**", True)],
+        extra_fields=[("Duration", f"**{duration_label}**", True), dm_status_field(dm_msg)],
         color=WARN_COLOR,
         thumbnail_url=getattr(member.display_avatar, "url", None),
     )
@@ -5273,11 +5346,15 @@ async def unmute(ctx, member: FlexibleMember):
     except discord.HTTPException as exc:
         logger.exception("Discord HTTP error removing timeout")
         return await ctx.send(f"❌ Discord couldn't remove the timeout (HTTP error {exc.status}). Please try again.")
+    dm_msg = await dm_mod_action(member, action="Timeout lifted", moderator=ctx.author,
+                                 reason="Your timeout was removed — you can speak again.",
+                                 guild=ctx.guild, color=SUCCESS_COLOR)
     panel = build_mod_action_embed(
         action_title="Timeout lifted",
         member_display=f"{member.mention}\n`{member.id}`",
         reason="Timeout removed — they can speak again.",
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
+        extra_fields=[dm_status_field(dm_msg)],
         color=SUCCESS_COLOR,
         thumbnail_url=getattr(member.display_avatar, "url", None),
     )
@@ -5356,6 +5433,9 @@ async def vcmute(ctx, member: FlexibleMember = None, duration: str = None, *, re
             old.cancel()
         label = "until unmuted"
         extras = [("Duration", "**Permanent**", True)]
+    dm_msg = await dm_mod_action(member, action="Voice mute", moderator=ctx.author, reason=reason,
+                                 guild=ctx.guild, duration=("Until unmuted" if not seconds else label))
+    extras.append(dm_status_field(dm_msg))
     panel = build_mod_action_embed(
         action_title="VC mute",
         member_display=f"{member.mention}\n`{member.id}`",
@@ -5391,11 +5471,15 @@ async def vcunmute(ctx, member: FlexibleMember = None):
         return await ctx.send("I can’t unmute them. I need **Mute Members** and a higher role.")
     except discord.HTTPException:
         return await ctx.send("Discord couldn’t unmute them.")
+    dm_msg = await dm_mod_action(member, action="Voice unmute", moderator=ctx.author,
+                                 reason="Your server voice mute was removed.",
+                                 guild=ctx.guild, color=SUCCESS_COLOR)
     panel = build_mod_action_embed(
         action_title="VC unmute",
         member_display=f"{member.mention}\n`{member.id}`",
         reason="Server mute removed.",
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
+        extra_fields=[dm_status_field(dm_msg)],
         color=SUCCESS_COLOR,
         thumbnail_url=getattr(member.display_avatar, "url", None),
     )
@@ -5443,6 +5527,9 @@ async def vcdeafen(ctx, member: FlexibleMember = None, duration: str = None, *, 
             old.cancel()
         label = "until undeafened"
         extras = [("Duration", "**Permanent**", True)]
+    dm_msg = await dm_mod_action(member, action="Voice deafen", moderator=ctx.author, reason=reason,
+                                 guild=ctx.guild, duration=("Until undeafened" if not seconds else label))
+    extras.append(dm_status_field(dm_msg))
     panel = build_mod_action_embed(
         action_title="VC deafen",
         member_display=f"{member.mention}\n`{member.id}`",
@@ -5478,11 +5565,15 @@ async def vcundeafen(ctx, member: FlexibleMember = None):
         return await ctx.send("I can’t undeafen them. I need **Deafen Members** and a higher role.")
     except discord.HTTPException:
         return await ctx.send("Discord couldn’t undeafen them.")
+    dm_msg = await dm_mod_action(member, action="Voice undeafen", moderator=ctx.author,
+                                 reason="Your server voice deafen was removed.",
+                                 guild=ctx.guild, color=SUCCESS_COLOR)
     panel = build_mod_action_embed(
         action_title="VC undeafen",
         member_display=f"{member.mention}\n`{member.id}`",
         reason="Server deafen removed.",
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
+        extra_fields=[dm_status_field(dm_msg)],
         color=SUCCESS_COLOR,
         thumbnail_url=getattr(member.display_avatar, "url", None),
     )
@@ -5497,11 +5588,19 @@ async def vcundeafen(ctx, member: FlexibleMember = None):
 @require_ban()
 async def ban(ctx, target_input: str, *, reason="No reason provided"):
     # normal server ban — kicks them out and keeps them out
+    dm_msg = None
     try:
         member = await resolve_member_arg(ctx, target_input)
         if not can_moderate_target(ctx, member):
             return await ctx.send("You can’t ban that member because of role hierarchy.")
-        await member.ban(reason=f"{ctx.author}: {reason}")
+        # DM first: once banned they usually can't be reached any more.
+        dm_msg = await dm_mod_action(member, action="Ban", moderator=ctx.author, reason=reason,
+                                     guild=ctx.guild, color=ERROR_COLOR)
+        try:
+            await member.ban(reason=f"{ctx.author}: {reason}")
+        except (discord.Forbidden, discord.HTTPException):
+            await _undo_dm(dm_msg)
+            raise
         target_id = member.id
         target_label = str(member)
     except commands.BadArgument:
@@ -5512,7 +5611,13 @@ async def ban(ctx, target_input: str, *, reason="No reason provided"):
                 user = await resolve_user_arg(ctx, target_input)
                 target_id = user.id
                 target_label = str(user)
-                await ctx.guild.ban(discord.Object(id=target_id), reason=f"{ctx.author}: {reason}")
+                dm_msg = await dm_mod_action(user, action="Ban", moderator=ctx.author, reason=reason,
+                                             guild=ctx.guild, color=ERROR_COLOR)
+                try:
+                    await ctx.guild.ban(discord.Object(id=target_id), reason=f"{ctx.author}: {reason}")
+                except (discord.Forbidden, discord.HTTPException):
+                    await _undo_dm(dm_msg)
+                    raise
             except commands.BadArgument:
                 return await ctx.send(f"Couldn’t find that user. Use a mention, ID, or exact username.")
         else:
@@ -5522,7 +5627,13 @@ async def ban(ctx, target_input: str, *, reason="No reason provided"):
                 target_label = f"{fetched} (`{target_id}`)"
             except (discord.NotFound, discord.HTTPException):
                 target_label = f"User `{target_id}`"
-            await ctx.guild.ban(discord.Object(id=target_id), reason=f"{ctx.author}: {reason}")
+            dm_msg = await dm_mod_action(discord.Object(id=target_id), action="Ban", moderator=ctx.author,
+                                         reason=reason, guild=ctx.guild, color=ERROR_COLOR)
+            try:
+                await ctx.guild.ban(discord.Object(id=target_id), reason=f"{ctx.author}: {reason}")
+            except (discord.Forbidden, discord.HTTPException):
+                await _undo_dm(dm_msg)
+                raise
     sanction_id = record_sanction(ctx.guild.id, target_id, ctx.author.id, "Ban", reason)
     panel = build_mod_action_embed(
         action_title="Member banned",
@@ -5530,6 +5641,7 @@ async def ban(ctx, target_input: str, *, reason="No reason provided"):
         reason=reason,
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
         case_id=sanction_id,
+        extra_fields=[dm_status_field(dm_msg)],
         color=ERROR_COLOR,
     )
     await ctx.send(embed=panel)
@@ -5544,11 +5656,14 @@ async def unban(ctx, user_id: int, *, reason="No reason provided"):
         await ctx.guild.unban(user, reason=f"{ctx.author}: {reason}")
     except discord.NotFound:
         return await ctx.send("I couldn’t find an active ban for that ID. Check the ID and try again.")
+    dm_msg = await dm_mod_action(user, action="Unban", moderator=ctx.author, reason=reason,
+                                 guild=ctx.guild, color=SUCCESS_COLOR)
     panel = build_mod_action_embed(
         action_title="Member unbanned",
         member_display=f"{user}\n`{user.id}`",
         reason=reason,
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
+        extra_fields=[dm_status_field(dm_msg)],
         color=SUCCESS_COLOR,
     )
     await ctx.send(embed=panel)
@@ -5564,12 +5679,19 @@ async def softban(ctx, member: FlexibleMember, *, reason="No reason provided"):
     reason = (reason or "No reason provided").strip()[:900] or "No reason provided"
     target_id = member.id
     target_label = str(member)
+    # DM first: they're removed from the server, so DMing afterwards often fails.
+    dm_msg = await dm_mod_action(member, action="Softban", moderator=ctx.author, reason=reason,
+                                 guild=ctx.guild,
+                                 note="You were removed from the server and your recent messages were purged. "
+                                      "You are free to rejoin.")
     try:
         await member.ban(reason=f"Softban by {ctx.author}: {reason}", delete_message_days=1)
         await ctx.guild.unban(discord.Object(id=target_id), reason=f"Softban complete by {ctx.author}")
     except discord.Forbidden:
+        await _undo_dm(dm_msg)
         return await ctx.send("I don’t have permission to ban/unban that member. Check Ban Members and role order.")
     except discord.HTTPException:
+        await _undo_dm(dm_msg)
         logger.exception("Softban failed for %s", target_id)
         return await ctx.send("Discord blocked the softban. They may already be banned, or something else went wrong.")
     sanction_id = record_sanction(ctx.guild.id, target_id, ctx.author.id, "Softban", reason,
@@ -5580,7 +5702,7 @@ async def softban(ctx, member: FlexibleMember, *, reason="No reason provided"):
         reason=reason,
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
         case_id=sanction_id,
-        extra_fields=[("Effect", "Kicked + recent messages purged (1 day)", False)],
+        extra_fields=[("Effect", "Kicked + recent messages purged (1 day)", False), dm_status_field(dm_msg)],
         color=WARN_COLOR,
     )
     await ctx.send(embed=panel)
@@ -5596,7 +5718,14 @@ async def softban(ctx, member: FlexibleMember, *, reason="No reason provided"):
 async def kick(ctx, member: FlexibleMember, *, reason="No reason provided"):
     if not can_moderate_target(ctx, member):
         return await ctx.send("You can’t kick that member because of role hierarchy.")
-    await member.kick(reason=f"{ctx.author}: {reason}")
+    # DM first: once kicked they usually can't be reached any more.
+    dm_msg = await dm_mod_action(member, action="Kick", moderator=ctx.author, reason=reason,
+                                 guild=ctx.guild)
+    try:
+        await member.kick(reason=f"{ctx.author}: {reason}")
+    except (discord.Forbidden, discord.HTTPException):
+        await _undo_dm(dm_msg)
+        raise
     sanction_id = record_sanction(ctx.guild.id, member.id, ctx.author.id, "Kick", reason)
     panel = build_mod_action_embed(
         action_title="Member kicked",
@@ -5604,6 +5733,7 @@ async def kick(ctx, member: FlexibleMember, *, reason="No reason provided"):
         reason=reason,
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
         case_id=sanction_id,
+        extra_fields=[dm_status_field(dm_msg)],
         color=WARN_COLOR,
         thumbnail_url=getattr(member.display_avatar, "url", None),
     )
@@ -5618,18 +5748,25 @@ async def blacklist_user(ctx, user: FlexibleUser, *, reason="Blacklisted"):
     reason = (reason or "Blacklisted").strip()[:900] or "Blacklisted"
     ban_reason = f"Blacklisted: {reason}"
 
+    # DM first: once banned they usually can't be reached any more.
+    dm_msg = await dm_mod_action(user, action="Blacklist (permanent ban)", moderator=ctx.author,
+                                 reason=reason, guild=ctx.guild, color=ERROR_COLOR)
+
     # ban them from the server if they're in it (or by id if not)
     member = ctx.guild.get_member(user.id)
     try:
         if member is not None:
             if not can_moderate_target(ctx, member) and ctx.author.id != ctx.guild.owner_id:
+                await _undo_dm(dm_msg)
                 return await ctx.send("You can’t blacklist that member because of role hierarchy.")
             await member.ban(reason=f"{ctx.author}: {ban_reason}")
         else:
             await ctx.guild.ban(discord.Object(id=user.id), reason=f"{ctx.author}: {ban_reason}")
     except discord.Forbidden:
+        await _undo_dm(dm_msg)
         return await ctx.send("I don’t have permission to ban that user. Check my role is above theirs and I have Ban Members.")
     except discord.HTTPException:
+        await _undo_dm(dm_msg)
         logger.exception("Failed to ban user %s during blacklist", user.id)
         return await ctx.send("Discord blocked the ban. They might already be banned, or something else went wrong.")
 
@@ -5645,7 +5782,7 @@ async def blacklist_user(ctx, user: FlexibleUser, *, reason="Blacklisted"):
         reason=reason,
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
         case_id=sanction_id,
-        extra_fields=[("Action", "Blacklisted + banned from the server", False)],
+        extra_fields=[("Action", "Blacklisted + banned from the server", False), dm_status_field(dm_msg)],
         color=ERROR_COLOR,
     )
     await ctx.send(embed=panel)
@@ -5687,7 +5824,10 @@ async def unblacklist_user(ctx, user_id: int, *, reason="Removed from blacklist"
         )
         return
 
-    await ctx.send(f"✅ **{label}** removed from the blacklist and unbanned.")
+    dm_msg = await dm_mod_action(user, action="Blacklist removed + unbanned", moderator=ctx.author,
+                                 reason=reason, guild=ctx.guild, color=SUCCESS_COLOR)
+    await ctx.send(f"✅ **{label}** removed from the blacklist and unbanned. "
+                   f"{'(User DMed.)' if dm_msg else '(Couldn’t DM them.)'}")
     await send_mod_log(
         ctx.guild,
         f"✅ **Blacklist removal + Unban**\nUser: {label} (`{user_id}`)\n"
@@ -6350,7 +6490,20 @@ async def unwarn(ctx, warning_id: int):
         (ctx.guild.id, warning_id),
     )
     db.commit()
-    await ctx.send(f"✅ Removed warning `#{warning_id}` from user `{row[0]}` and its sanctions history.")
+    unwarned = ctx.guild.get_member(row[0])
+    if unwarned is None:
+        try:
+            unwarned = await bot.fetch_user(row[0])
+        except (discord.NotFound, discord.HTTPException):
+            unwarned = None
+    dm_msg = None
+    if unwarned is not None:
+        dm_msg = await dm_mod_action(unwarned, action="Warning removed", moderator=ctx.author,
+                                     reason=f"Warning #{warning_id} was removed from your record. "
+                                            f"Original reason: {row[1]}",
+                                     guild=ctx.guild, color=SUCCESS_COLOR)
+    await ctx.send(f"✅ Removed warning `#{warning_id}` from user `{row[0]}` and its sanctions history. "
+                   f"{'(User DMed.)' if dm_msg else '(Couldn’t DM them.)'}")
     await send_mod_log(ctx.guild, f"🧹 **Warning removed**\nWarning: `#{warning_id}`\nUser ID: `{row[0]}`\nOriginal reason: {row[1]}\nBy: {ctx.author} (`{ctx.author.id}`)")
 
 
