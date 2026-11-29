@@ -17,8 +17,15 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("galaxy_bot")
 
-# Keep the bot token outside this file, in .env as DISCORD_TOKEN=your_token.
-TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+# ---------------------------------------------------------------------------
+# BOT TOKEN — paste your Discord bot token between the quotes below if you
+# are not using a .env file / host environment variable.
+# Prefer DISCORD_TOKEN in the environment or .env when possible (safer).
+# Environment / .env always wins over the value in this file.
+# ---------------------------------------------------------------------------
+BOT_TOKEN = "MTU3NDYzNDI3NzMzMTY3MzE1OA.Golr8r.plfJAse9nZkl8f4LztFAutZYQGyEg-OJvEaJ98"  # <- put token here, e.g. BOT_TOKEN = "MTIz...."
+
+TOKEN = (os.getenv("DISCORD_TOKEN", "") or BOT_TOKEN or "").strip()
 PREFIX = os.getenv("PREFIX", "+")
 # For multiple servers, optionally set JSON environment variables keyed by
 # Discord server ID. Example:
@@ -9525,6 +9532,10 @@ async def _natural_take_listener(message):
 
 bot.add_listener(_natural_take_listener, "on_message")
 if not TOKEN:
-    raise SystemExit("Galaxy Bot cannot start: DISCORD_TOKEN is missing. Add DISCORD_TOKEN=your_bot_token to the host environment or .env file, then restart.")
+    raise SystemExit(
+        "Galaxy Bot cannot start: no bot token found. "
+        "Either set DISCORD_TOKEN in the environment / .env, "
+        "or paste the token into BOT_TOKEN near the top of this file, then restart."
+    )
 
 bot.run(TOKEN)
