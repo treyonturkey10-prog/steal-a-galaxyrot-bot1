@@ -9400,6 +9400,127 @@ async def _natural_give_listener(message):
 
 
 bot.add_listener(_natural_give_listener, "on_message")
+# #############################################################################
+# PART 8: NATURAL-LANGUAGE "take role"
+# Paste this block BELOW Part 7 (natural_role_give.py) and above:  if not TOKEN:
+# It reuses helpers from Part 7, so Part 7 must be in the file too.
+#
+# Staff (Perm 5+, same as +delrole) can type in chat, no prefix:
+#   take @user Trial Moderator          take role @user Event Host
+#   take Event Host from @user          remove Event Host from Geek
+#   take @Event Host @user              (role ping + user ping)
+#   take Geek Trial Moderator           (person by name, role by exact name)
+#   reply to someone:  take Event Host
+# Silent if it can't tell WHO and WHICH ROLE.
+# #############################################################################
+NATURAL_TAKE_RE = re.compile(
+    r"^\s*(?:pls\s+|please\s+)?(?:take|remove|revoke|strip)\s+(?:the\s+)?(?:role\s+)?(.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _clean_take_text(text):
+    text = re.sub(r"<@!?\d{15,22}>|<@&\d{15,22}>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" :,-–—")
+    while True:
+        new = re.sub(r"^(?:from|off|the|role)\s+|\s+(?:from|off|role)$", "", text, flags=re.I).strip(" :,-–—")
+        if new == text:
+            return text
+        text = new
+
+
+async def _natural_take_parse(message, rest):
+    """Return (member, role) or (None, None)."""
+    guild = message.guild
+    ctx_like = SimpleNamespace(guild=guild)
+
+    role = None
+    for rid in re.findall(r"<@&(\d{15,22})>", rest):
+        r = guild.get_role(int(rid))
+        if r is not None:
+            role = r
+            break
+
+    member = None
+    user_ping = re.search(r"<@!?(\d{15,22})>", rest)
+    if user_ping:
+        uid = int(user_ping.group(1))
+        member = guild.get_member(uid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(uid)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                member = None
+
+    leftover = _clean_take_text(rest)
+
+    if member is not None and role is not None:
+        return member, role
+    if member is not None:
+        if leftover:
+            role = _find_role_exact(guild, leftover) or await find_role_by_name(ctx_like, leftover)
+        return (member, role) if role else (None, None)
+    if role is not None:
+        if leftover:
+            member = _find_member_by_name(guild, leftover)
+        if member is None and message.reference and message.reference.message_id:
+            member = await _replied_member(message)
+        return (member, role) if member else (None, None)
+
+    if not leftover:
+        return None, None
+    pairs = []
+    from_split = re.split(r"\s+(?:from|off)\s+", leftover, flags=re.I)
+    if len(from_split) >= 2:                     # "<role> from <person>"
+        pairs.append((from_split[-1], " from ".join(from_split[:-1])))
+    words = leftover.split()
+    for i in range(1, len(words)):               # "<person> <role>"
+        pairs.append((" ".join(words[:i]), " ".join(words[i:])))
+    for person_text, role_text in pairs:
+        r = _find_role_exact(guild, _clean_take_text(role_text))
+        m = _find_member_by_name(guild, person_text) if r else None
+        if m and r:
+            return m, r
+    if message.reference and message.reference.message_id:
+        r = _find_role_exact(guild, leftover)
+        if r:
+            m = await _replied_member(message)
+            if m:
+                return m, r
+    return None, None
+
+
+async def _natural_take_listener(message):
+    if message.guild is None or message.author.bot:
+        return
+    content = message.content or ""
+    if not content or content.startswith(PREFIX):
+        return
+    match = NATURAL_TAKE_RE.match(content)
+    if not match:
+        return
+
+    author = message.guild.get_member(message.author.id)
+    if author is None:
+        return
+    if not (
+        author.id in SPECIAL_USERS
+        or author.id == message.guild.owner_id
+        or has_staff_rank(author, 5)
+    ):
+        return
+
+    try:
+        member, role = await _natural_take_parse(message, match.group(1))
+        if member is None or role is None:
+            return
+        ctx = await bot.get_context(message, cls=GalaxyContext)
+        await update_member_role(ctx, member, str(role.id), adding=False)
+    except Exception:
+        logger.exception("Natural-language role take failed for message %s", message.id)
+
+
+bot.add_listener(_natural_take_listener, "on_message")
 if not TOKEN:
     raise SystemExit("Galaxy Bot cannot start: DISCORD_TOKEN is missing. Add DISCORD_TOKEN=your_bot_token to the host environment or .env file, then restart.")
 
