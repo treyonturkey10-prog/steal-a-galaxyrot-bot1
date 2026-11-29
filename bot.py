@@ -2426,6 +2426,11 @@ def remember_deleted_message(message):
         "attachments": [attachment.url for attachment in message.attachments[:4]],
         "channel_id": message.channel.id,
         "message_id": message.id,
+        # Save resolved mention names so +snipe shows who was pinged, not raw IDs.
+        "mentioned_users": [
+            f"{u.display_name} ({u.name})" if getattr(u, "display_name", None) != u.name else u.name
+            for u in message.mentions
+        ],
     }
     history = sniped_messages.setdefault(message.channel.id, [])
     # Avoid duplicate ids if Discord fires delete more than once
@@ -2484,6 +2489,13 @@ def build_snipe_embed(entry, index, total):
     )
     panel.add_field(name="Channel", value=f"<#{entry.get('channel_id')}>", inline=True)
     panel.add_field(name="Author ID", value=f"`{entry.get('author_id')}`", inline=True)
+    mentioned_users = entry.get("mentioned_users") or []
+    if mentioned_users:
+        panel.add_field(
+            name="Pinged",
+            value=discord.utils.escape_mentions(", ".join(mentioned_users))[:1024],
+            inline=False,
+        )
     if entry.get("created_at"):
         panel.add_field(
             name="Originally sent",
