@@ -6380,7 +6380,8 @@ def _strip_invisible(text):
 
 AUTO_CODE_CHANNEL_ID = 1575961199047348366   # channel where the bot drops codes by itself
 AUTO_CODE_MIN = 1                            # smallest automatic reward (coins)
-AUTO_CODE_MAX = 50_000_000                   # biggest automatic reward: 50 million coins
+AUTO_CODE_MAX = 1_000_000                    # biggest automatic reward: 1 million coins (very rare)
+AUTO_CODE_RARITY = 8                         # higher = rarer big rewards (reward = MAX * random()**RARITY)
 AUTO_CODE_INTERVAL_SECONDS = 30 * 60         # an automatic drop every 30 minutes, whether or not staff used +code
 AUTO_CODE_STOCK = 3                           # stock when an automatic drop gets the bonus stock
 AUTO_CODE_STOCK_CHANCE = 0.10                 # 10% chance an automatic code gets 3 claims; otherwise it gets 1
@@ -6449,7 +6450,7 @@ async def auto_code_scheduler():
                 if now - last < AUTO_CODE_INTERVAL_SECONDS:
                     continue
                 last_auto_code_at[guild.id] = now  # reset first so a failure can't loop-spam
-                reward = random.randint(AUTO_CODE_MIN, AUTO_CODE_MAX)
+                reward = max(AUTO_CODE_MIN, min(AUTO_CODE_MAX, int(AUTO_CODE_MAX * (random.random() ** AUTO_CODE_RARITY))))
                 # Automatic drops normally have 1 claim. Only 10% (configurable)
                 # receive bonus stock (3 claims by default). Each member can claim
                 # a particular code only once.
