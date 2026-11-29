@@ -8624,7 +8624,7 @@ async def endpoll(ctx, message_id: str = None):
         return await ctx.send("I couldn't edit that poll to close it.")
     await ctx.send(embed=build_galaxy_embed(
         f"{ctx.author.mention} ended the poll early. [Jump to poll]({msg.jump_url})",
-        title="GALAXY  /  POLL ENDED", color=WARN_COLOR, footer="GALAXY  ·  POLLS"))
+        title="GALAXY  /  POLL ENDED", color=WARN_COLOR, footer="Galaxy  ·  POLLS"))
 
 
 # Commands whose message gets deleted as soon as they are used (aliases count too:
@@ -8632,7 +8632,8 @@ async def endpoll(ctx, message_id: str = None):
 # Add or remove command names here to change it.
 AUTO_DELETE_COMMANDS = {
     "code", "riddle", "coinflip", "rob", "deposit", "withdraw",
-    "resetcoins", "tradecoins", "endriddle", "leaderboard", "endpoll",
+    "resetcoins", "tradecoins", "endriddle", "leaderboard", "endpoll", "mines",
+    "wheel", "hilo", "ban", "strike", "strikes", "removestrike",
 }
 
 
