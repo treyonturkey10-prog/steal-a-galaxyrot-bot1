@@ -976,6 +976,7 @@ ROB_STEAL_MAX_PCT = 0.30
 ROB_FINE_PCT = 0.15              # failed rob: you pay 15% of your wallet to the victim
 ROB_MIN_VICTIM_WALLET = 100      # can't rob someone with less than this in their wallet
 ROB_MIN_ROBBER_WALLET = 100      # you need at least this to attempt (so the fine means something)
+ROB_UNLIMITED_ROLE_ID = 1575010839700967465   # this role: +rob always succeeds, no daily limit
 
 
 def get_bank_balance(guild_id, user_id):
@@ -1018,7 +1019,7 @@ def _move_wallet_bank(guild_id, user_id, amount, to_bank):
         raise
 
 
-def rob_coins(guild_id, robber_id, victim_id, day):
+def rob_coins(guild_id, robber_id, victim_id, day, always_win=False):
     """Atomically run one rob attempt. Only the victim's WALLET can be taken.
 
     Returns a dict with a "status" key:
@@ -1032,7 +1033,7 @@ def rob_coins(guild_id, robber_id, victim_id, day):
             (guild_id, robber_id, day),
         ).fetchone()
         used = int(row[0]) if row else 0
-        if used >= ROB_DAILY_LIMIT:
+        if used >= ROB_DAILY_LIMIT and not always_win:
             db.commit()
             return {"status": "limit", "used": used}
 
@@ -1049,22 +1050,23 @@ def rob_coins(guild_id, robber_id, victim_id, day):
             (guild_id, victim_id)).fetchone()[0])
 
         # These checks do NOT use up an attempt.
-        if r_wallet < ROB_MIN_ROBBER_WALLET:
+        if r_wallet < ROB_MIN_ROBBER_WALLET and not always_win:
             db.commit()
             return {"status": "robber_poor", "wallet": r_wallet}
         if v_wallet < ROB_MIN_VICTIM_WALLET:
             db.commit()
             return {"status": "victim_poor", "wallet": v_wallet}
 
-        db.execute(
-            "INSERT INTO rob_log(guild_id,user_id,day,attempts) VALUES(?,?,?,1) "
-            "ON CONFLICT(guild_id,user_id,day) DO UPDATE SET attempts=attempts+1",
-            (guild_id, robber_id, day),
-        )
-        used += 1
-        left = ROB_DAILY_LIMIT - used
+        if not always_win:
+            db.execute(
+                "INSERT INTO rob_log(guild_id,user_id,day,attempts) VALUES(?,?,?,1) "
+                "ON CONFLICT(guild_id,user_id,day) DO UPDATE SET attempts=attempts+1",
+                (guild_id, robber_id, day),
+            )
+            used += 1
+        left = None if always_win else ROB_DAILY_LIMIT - used
 
-        if random.random() < ROB_SUCCESS_CHANCE:
+        if always_win or random.random() < ROB_SUCCESS_CHANCE:
             amount = int(v_wallet * random.uniform(ROB_STEAL_MIN_PCT, ROB_STEAL_MAX_PCT))
             amount = max(1, min(amount, v_wallet))
             db.execute(
@@ -4246,7 +4248,8 @@ async def galaxy_rob(ctx, member: FlexibleMember):
         return await ctx.send("You can't rob yourself.")
 
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    result = rob_coins(ctx.guild.id, ctx.author.id, member.id, day)
+    unlimited = ROB_UNLIMITED_ROLE_ID in member_role_ids(ctx.author)
+    result = rob_coins(ctx.guild.id, ctx.author.id, member.id, day, always_win=unlimited)
     status = result["status"]
 
     if status == "limit":
@@ -4267,7 +4270,7 @@ async def galaxy_rob(ctx, member: FlexibleMember):
         )
 
     left = result["left"]
-    attempts_text = f"Rob attempts left today: **{left}/{ROB_DAILY_LIMIT}**"
+    attempts_text = "Rob attempts left today: **unlimited**" if left is None else f"Rob attempts left today: **{left}/{ROB_DAILY_LIMIT}**"
     if status == "success":
         panel = build_galaxy_embed(
             f"🦹 {ctx.author.mention} robbed {member.mention} and got away with "
