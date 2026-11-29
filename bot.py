@@ -636,6 +636,21 @@ except sqlite3.OperationalError:
     pass  # column already exists on older DBs
 db.commit()
 
+db.execute("""CREATE TABLE IF NOT EXISTS riddle_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    question TEXT,
+    answer TEXT,
+    difficulty TEXT,
+    used_at REAL NOT NULL
+)""")
+db.execute("CREATE INDEX IF NOT EXISTS idx_riddle_history_fp ON riddle_history(guild_id, fingerprint)")
+db.execute("CREATE INDEX IF NOT EXISTS idx_riddle_history_used ON riddle_history(guild_id, used_at)")
+db.commit()
+
+
+
 # JSON safety-net for balances. Survives some host mishaps when kept on a volume.
 COIN_BACKUP_PATHS = []
 for _bp in (
@@ -1104,7 +1119,7 @@ def rob_coins(guild_id, robber_id, victim_id, day, always_win=False):
 
 
 GALAXY_QUESTIONS = [
-    # EASY
+    # ===================== EASY =====================
     {"difficulty": "Easy", "question": "What has keys but cannot open locks?", "answer": "piano", "hints": ["It makes music.", "It can be grand or upright.", "It usually has black and white keys."]},
     {"difficulty": "Easy", "question": "What gets wetter the more it dries?", "answer": "towel", "hints": ["You use it after washing.", "It absorbs water.", "You might hang it in a bathroom."]},
     {"difficulty": "Easy", "question": "What has a face and two hands but no arms or legs?", "answer": "clock", "hints": ["It helps you stay on schedule.", "It can hang on a wall.", "Its hands point to numbers."]},
@@ -1117,35 +1132,30 @@ GALAXY_QUESTIONS = [
     {"difficulty": "Easy", "question": "What has cities but no houses, forests but no trees, and water but no fish?", "answer": "map", "hints": ["It helps you find places.", "It can be folded or digital.", "It shows roads and locations."]},
     {"difficulty": "Easy", "question": "What has to be broken before you can use it?", "answer": "egg", "hints": ["It comes from a bird.", "It is often eaten for breakfast.", "You crack its shell to use it."]},
     {"difficulty": "Easy", "question": "What has four legs but cannot walk?", "answer": "table", "hints": ["It is furniture.", "People often eat or work at it.", "It stands on four legs."]},
-    {"difficulty": "Easy", "question": "What is full of holes but still holds water?", "answer": "sponge", "hints": ["It is used for cleaning.", "It absorbs liquids.", "It has lots of tiny holes."]},
-    {"difficulty": "Easy", "question": "What has a thumb and four fingers but is not alive?", "answer": "glove", "hints": ["You wear it.", "It can keep your hand warm.", "It fits over your fingers."]},
-    {"difficulty": "Easy", "question": "What goes around a yard but never moves?", "answer": "fence", "hints": ["It can be made of wood.", "It marks a boundary.", "It surrounds an area of land."]},
+    {"difficulty": "Easy", "question": "What building has the most stories?", "answer": "library", "hints": ["Stories can mean floors or tales.", "It is full of books.", "People borrow books from it."]},
+    {"difficulty": "Easy", "question": "What runs but never walks?", "answer": "water", "hints": ["It can flow in a stream.", "It is a liquid.", "Rivers do this."]},
+    {"difficulty": "Easy", "question": "What has ears but cannot hear?", "answer": "corn", "hints": ["It is a plant.", "You eat its kernels.", "Its 'ears' grow on a stalk."]},
 
-    # MEDIUM
-    {"difficulty": "Medium", "question": "The more you take, the more you leave behind. What are they?", "answer": "footsteps", "hints": ["You make them while moving.", "They can appear in sand or snow.", "They are marks left by your feet."]},
-    {"difficulty": "Medium", "question": "What has words but never speaks?", "answer": "book", "hints": ["It can tell a story.", "You turn its pages.", "You read it, rather than hear it talk."]},
+    # ===================== MEDIUM =====================
+    {"difficulty": "Medium", "question": "I speak without a mouth and hear without ears. I have no body, but I come alive with wind. What am I?", "answer": "echo", "hints": ["You might hear me in a canyon.", "I repeat what you say.", "I am a reflection of sound."]},
+    {"difficulty": "Medium", "question": "The more of this there is, the less you see. What is it?", "answer": "darkness", "hints": ["It fills a room when lights are off.", "It is the opposite of light.", "Night is full of it."]},
+    {"difficulty": "Medium", "question": "What has a head, a tail, is brown, and has no legs?", "answer": "penny", "hints": ["It is a coin.", "It is the smallest U.S. denomination.", "Lincoln is on one side."]},
+    {"difficulty": "Medium", "question": "What invention lets you look through a wall?", "answer": "window", "hints": ["It is in most buildings.", "It is made of glass.", "You can open or close it."]},
+    {"difficulty": "Medium", "question": "I am always in front of you but cannot be seen. What am I?", "answer": "future", "hints": ["It has not happened yet.", "You move toward it every second.", "It is the opposite of the past."]},
     {"difficulty": "Medium", "question": "What can fill a room but takes up no space?", "answer": "light", "hints": ["It helps you see.", "It can come from a bulb or the sun.", "Darkness disappears when it is present."]},
-    {"difficulty": "Medium", "question": "What belongs to you but other people use it more than you do?", "answer": "name", "hints": ["You are given it.", "People use it to get your attention.", "It identifies you."]},
-    {"difficulty": "Medium", "question": "What has branches but no leaves, trunk, or fruit?", "answer": "bank", "hints": ["It is not a tree.", "It can be associated with money.", "A river can also have one."]},
-    {"difficulty": "Medium", "question": "What can run but never walks, has a mouth but never talks, and has a bed but never sleeps?", "answer": "river", "hints": ["It is found outdoors.", "It flows downhill.", "It has a riverbed and river mouth."]},
-    {"difficulty": "Medium", "question": "What disappears as soon as you say its name?", "answer": "silence", "hints": ["It is the absence of sound.", "It can be peaceful.", "Speaking ends it."]},
-    {"difficulty": "Medium", "question": "What has a head, a tail, but no body?", "answer": "coin", "hints": ["It is small and metallic.", "It can be flipped.", "It has two sides traditionally called head and tail."]},
-    {"difficulty": "Medium", "question": "What can you catch but not throw?", "answer": "cold", "hints": ["It can make you feel unwell.", "It is contagious.", "It is a common illness."]},
-    {"difficulty": "Medium", "question": "What has an endless supply of letters but starts empty?", "answer": "mailbox", "hints": ["It is usually outside.", "People put envelopes into it.", "It collects mail."]},
-    {"difficulty": "Medium", "question": "What is always in front of you but cannot be seen?", "answer": "future", "hints": ["It has not happened yet.", "It comes after the present.", "It is the time ahead."]},
-    {"difficulty": "Medium", "question": "What has many rings but no fingers?", "answer": "telephone", "hints": ["It can make a sound when someone calls.", "Older versions sat on a desk.", "It is used to communicate over distance."]},
+    {"difficulty": "Medium", "question": "What word is spelled incorrectly in every dictionary?", "answer": "incorrectly", "hints": ["Read the question carefully.", "It is a play on the word itself.", "The word 'incorrectly' is always spelled that way."]},
     {"difficulty": "Medium", "question": "What has a bottom at the top?", "answer": "leg", "hints": ["It is part of a person.", "It helps you stand and walk.", "Your leg has a bottom near the foot and a top near the hip."]},
-    {"difficulty": "Medium", "question": "What gets bigger the more you take away from it?", "answer": "hole", "hints": ["It can be in the ground.", "Removing material can enlarge it.", "It is an empty opening."]},
-    {"difficulty": "Medium", "question": "What has 13 hearts but no other organs?", "answer": "deck of cards", "hints": ["It is used in games.", "It has four suits.", "One suit contains thirteen hearts."]},
+    {"difficulty": "Medium", "question": "Forward I am heavy, but backward I am not. What am I?", "answer": "ton", "hints": ["Think about spelling.", "One direction is a unit of weight.", "Backward it spells 'not'."]},
+    {"difficulty": "Medium", "question": "What disappears as soon as you say its name?", "answer": "silence", "hints": ["It exists when no one is talking.", "Making a sound ends it.", "Quiet rooms have it."]},
+    {"difficulty": "Medium", "question": "I have branches, but no fruit, trunk, or leaves. What am I?", "answer": "bank", "hints": ["People keep money here.", "It is a business, not a tree.", "It can have many locations."]},
+    {"difficulty": "Medium", "question": "What can you hold without ever touching or using your hands?", "answer": "breath", "hints": ["You do it every day.", "You stop doing it when you speak under water.", "You inhale and hold it."]},
+    {"difficulty": "Medium", "question": "What has many keys but cannot open a single door?", "answer": "keyboard", "hints": ["You type on it.", "It connects to a computer.", "It has letters and numbers."]},
+    {"difficulty": "Medium", "question": "The person who makes it sells it. The person who buys it never uses it. The person who uses it never knows they are using it. What is it?", "answer": "coffin", "hints": ["It is related to funerals.", "It holds someone at the end of life.", "The buyer is usually family of the user."]},
+    {"difficulty": "Medium", "question": "What five-letter word becomes shorter when you add two letters to it?", "answer": "short", "hints": ["Think about the word itself.", "Add 'er' to the end.", "Short + er = shorter."]},
 
-    # HARD
-    {"difficulty": "Hard", "question": "I am not alive, but I grow; I have no lungs, but I need air; I have no mouth, but water kills me. What am I?", "answer": "fire", "hints": ["I can spread if unchecked.", "I give off heat.", "Water usually extinguishes me."]},
-    {"difficulty": "Hard", "question": "A man looks at a picture and says, 'Brothers and sisters I have none, but that man's father is my father's son.' Who is in the picture?", "answer": "his son", "hints": ["The speaker has no siblings.", "'My father's son' refers to the speaker.", "The speaker is the picture subject's father."]},
-    {"difficulty": "Hard", "question": "What five-letter word becomes shorter when you add two letters to it?", "answer": "short", "hints": ["It describes length.", "Add the letters E and R.", "The result is the comparative word 'shorter'."]},
-    {"difficulty": "Hard", "question": "I have keys, space, and enter, but no room. What am I?", "answer": "keyboard", "hints": ["I am part of a computer setup.", "I have buttons called keys.", "You type with me."]},
-    {"difficulty": "Hard", "question": "What three numbers, none of them zero, give the same result when multiplied and added?", "answer": "1 2 3", "hints": ["There are three numbers.", "Their sum is six.", "1 × 2 × 3 equals 1 + 2 + 3."]},
+    # ===================== HARD (classic / logic) =====================
     {"difficulty": "Hard", "question": "I shave every day, but my beard stays the same. Who am I?", "answer": "barber", "hints": ["I work with other people's hair.", "I use a razor.", "I shave customers, not myself in this riddle."]},
-    {"difficulty": "Hard", "question": "What word is pronounced the same if you remove four of its five letters?", "answer": "queue", "hints": ["It is often formed when people wait.", "It has five letters.", "Remove U, E, U, and E, leaving Q, which sounds like the word."]},
+    {"difficulty": "Hard", "question": "What English word retains the same pronunciation even after you take away four of its five letters?", "answer": "queue", "hints": ["It is often formed when people wait.", "It has five letters.", "Remove U, E, U, and E, leaving Q, which sounds like the word."]},
     {"difficulty": "Hard", "question": "Two fathers and two sons go fishing. They catch three fish, and each gets one. How is that possible?", "answer": "three people", "hints": ["There are not four people.", "One person is both a father and a son.", "They are grandfather, father, and son."]},
     {"difficulty": "Hard", "question": "What can be seen once in a minute, twice in a moment, but never in a thousand years?", "answer": "m", "hints": ["Think about spelling, not time itself.", "Look at the words minute and moment.", "The letter M appears once in minute, twice in moment, and not in thousand years."]},
     {"difficulty": "Hard", "question": "I am taken from a mine, shut in a wooden case, and used by almost everyone. What am I?", "answer": "pencil lead", "hints": ["I am a mineral-based material.", "I am encased in wood.", "I write inside pencils; commonly called graphite."]},
@@ -1154,7 +1164,111 @@ GALAXY_QUESTIONS = [
     {"difficulty": "Hard", "question": "If you have me, you want to share me. If you share me, you no longer have me. What am I?", "answer": "secret", "hints": ["It is information.", "You may keep it hidden.", "Telling others means it is no longer secret."]},
     {"difficulty": "Hard", "question": "What is so fragile that saying its name breaks it?", "answer": "silence", "hints": ["It can exist in a quiet room.", "A sound interrupts it.", "Speaking breaks it."]},
     {"difficulty": "Hard", "question": "A word has six letters. Remove one and twelve remain. What is it?", "answer": "dozens", "hints": ["Think of a word for a group of twelve.", "It is plural.", "A dozen is twelve; dozens can remain after one is removed."]},
+    {"difficulty": "Hard", "question": "I am an odd number. Take away a letter and I become even. What number am I?", "answer": "seven", "hints": ["Spell the number.", "Remove one letter from the word.", "S-E-V-E-N without the S is E-V-E-N."]},
+    {"difficulty": "Hard", "question": "What belongs to you but is used more by others?", "answer": "name", "hints": ["People call you by it.", "It is not a physical object.", "Others say it when they address you."]},
+    {"difficulty": "Hard", "question": "A man looks at a photograph and says, \"Brothers and sisters I have none, but that man's father is my father's son.\" Who is in the photo?", "answer": "his son", "hints": ["\"My father's son\" with no brothers is the man himself.", "So he is saying \"that man's father is me.\"", "The person in the photo is his son."]},
+    {"difficulty": "Hard", "question": "How can you make the number 7 even without addition, subtraction, multiplication, or division?", "answer": "remove s", "hints": ["Think about the word SEVEN.", "Remove one letter.", "S-E-V-E-N without S is EVEN."]},
+    {"difficulty": "Hard", "question": "I have cities, but no houses. I have mountains, but no trees. I have water, but no fish. I have roads, but no cars. What am I?", "answer": "map", "hints": ["I represent real places.", "I can be paper or digital.", "Navigators use me."]},
+    {"difficulty": "Hard", "question": "What comes once in a minute, twice in a moment, but never in a hundred years?", "answer": "m", "hints": ["Count letters in the words.", "Look at \"minute\" and \"moment\".", "The letter M is the key."]},
+    {"difficulty": "Hard", "question": "The more you take, the more you leave behind. What are they?", "answer": "footsteps", "hints": ["You make them when you walk.", "Each step adds one more.", "They mark where you have been."]},
+    {"difficulty": "Hard", "question": "What has 13 hearts but no other organs?", "answer": "deck of cards", "hints": ["It is used in games.", "Hearts is a suit.", "A standard pack has 52 cards and four suits."]},
+    {"difficulty": "Hard", "question": "I can be cracked, made, told, and played. What am I?", "answer": "joke", "hints": ["People laugh at me.", "You can \"tell\" one.", "A bad one can \"fall flat.\""]},
+    {"difficulty": "Hard", "question": "What English word has three consecutive double letters?", "answer": "bookkeeper", "hints": ["It is a job title.", "Think of someone who keeps financial records.", "OO, KK, and EE appear in a row."]},
+    {"difficulty": "Hard", "question": "A rooster lays an egg on a barn roof. Which way does it roll?", "answer": "roosters dont lay eggs", "hints": ["Think about biology.", "Only hens lay eggs.", "The premise is impossible."]},
+    {"difficulty": "Hard", "question": "What can run but never walks, has a mouth but never talks, has a head but never weeps, has a bed but never sleeps?", "answer": "river", "hints": ["It is a body of water.", "It flows from source to sea.", "It has a riverbed and a river mouth."]},
+    {"difficulty": "Hard", "question": "I am not alive, but I grow; I don't have lungs, but I need air; I don't have a mouth, but water kills me. What am I?", "answer": "fire", "hints": ["I consume fuel.", "Oxygen keeps me going.", "Water is used to put me out."]},
+    {"difficulty": "Hard", "question": "What is always coming but never arrives?", "answer": "tomorrow", "hints": ["It is a day.", "When it arrives, it is no longer this word.", "It is always one day ahead."]},
+    {"difficulty": "Hard", "question": "You see a boat filled with people, yet there is not a single person on board. How is that possible?", "answer": "all married", "hints": ["Think about the word \"single.\"", "It is a word play on relationship status.", "Everyone on board is married."]},
+    {"difficulty": "Hard", "question": "What word becomes shorter when you add two letters to it?", "answer": "short", "hints": ["Add letters to the end of the word.", "The resulting word means less long.", "SHORT + ER = SHORTER."]},
+    {"difficulty": "Hard", "question": "I have keys but no locks. I have space but no room. You can enter but cannot go outside. What am I?", "answer": "keyboard", "hints": ["You use me with a computer.", "I have letters, numbers, and a space bar.", "Enter is one of my keys."]},
+    {"difficulty": "Hard", "question": "What is so light that the strongest person cannot hold it for more than a few minutes?", "answer": "breath", "hints": ["Everyone does this constantly.", "You cannot keep it held forever.", "You inhale and hold it."]},
+    {"difficulty": "Hard", "question": "A woman shoots her husband, then holds him underwater for five minutes. Next she hangs him. Later they enjoy dinner together. How?", "answer": "photograph", "hints": ["She is not committing a crime.", "Think about cameras and development.", "She shoots a photo, develops it in liquid, then hangs it to dry."]},
+    {"difficulty": "Hard", "question": "What begins with T, ends with T, and has T in it?", "answer": "teapot", "hints": ["It is an object used for drinks.", "It holds hot water and leaves.", "You pour tea from it."]},
+    {"difficulty": "Hard", "question": "Before Mount Everest was discovered, what was the highest mountain on Earth?", "answer": "mount everest", "hints": ["Discovery does not change height.", "It was always the tallest.", "People just did not know about it yet."]},
+    {"difficulty": "Hard", "question": "What has four letters, sometimes has nine letters, but never has five letters.", "answer": "what", "hints": ["Read the sentence as statements about a word.", "The answer is the first word of the riddle.", "WHAT has 4 letters; SOMETIMES has 9; NEVER has 5."]},
+    {"difficulty": "Hard", "question": "I go in dry and come out wet. The longer I'm in, the stronger I get. What am I?", "answer": "tea bag", "hints": ["You put me in a cup.", "Hot water is involved.", "I flavor a drink."]},
+    {"difficulty": "Hard", "question": "What is full of holes but still holds water?", "answer": "sponge", "hints": ["It is used for cleaning.", "It absorbs liquid.", "You squeeze it out afterward."]},
+    {"difficulty": "Hard", "question": "What has one head, one foot, and four legs?", "answer": "bed", "hints": ["You sleep on it.", "It is furniture.", "Headboard and footboard are parts of it."]},
+    {"difficulty": "Hard", "question": "First you throw away the outside and cook the inside. Then you eat the outside and throw away the inside. What did you eat?", "answer": "corn on the cob", "hints": ["It is a vegetable.", "You remove the husk first.", "You eat the kernels and discard the cob."]},
+    {"difficulty": "Hard", "question": "What has a ring but no finger?", "answer": "telephone", "hints": ["It can make a sound.", "People used to \"answer\" it.", "Older ones sat on a base with a dial or buttons."]},
+    {"difficulty": "Hard", "question": "I fly without wings. I cry without eyes. Wherever I go, darkness follows me. What am I?", "answer": "cloud", "hints": ["I am in the sky.", "I can bring rain.", "I can block the sun."]},
+    {"difficulty": "Hard", "question": "What can travel the world while staying in a corner?", "answer": "stamp", "hints": ["It sticks to paper.", "Mail uses it.", "It proves postage was paid."]},
+    {"difficulty": "Hard", "question": "How many months have 28 days?", "answer": "all of them", "hints": ["Do not only think of February.", "Every month has at least 28 days.", "The trick is \"at least,\" not \"exactly.\""]},
+    {"difficulty": "Hard", "question": "What word is pronounced the same if you remove four of its five letters?", "answer": "queue", "hints": ["It means a line of people.", "Only one letter is spoken as the whole word.", "Q sounds like the full word."]},
+    {"difficulty": "Hard", "question": "A man walks into a bar and asks for a glass of water. The bartender pulls out a gun. The man says thank you and leaves. Why?", "answer": "hiccups", "hints": ["The man had a problem the water was meant to fix.", "The bartender used a different cure.", "A sudden scare can stop hiccups."]},
+    {"difficulty": "Hard", "question": "What gets bigger the more you take away from it?", "answer": "hole", "hints": ["It is empty space.", "Digging removes material.", "Removing more makes it larger."]},
+    {"difficulty": "Hard", "question": "I have no life, but I can die. What am I?", "answer": "battery", "hints": ["I power devices.", "When I am empty, people say I died.", "You might recharge or replace me."]},
+    {"difficulty": "Hard", "question": "What has a neck but no head, and wears a cap?", "answer": "bottle", "hints": ["It holds liquid.", "You twist or pop something on top.", "Glass or plastic forms."]},
+    {"difficulty": "Hard", "question": "The more you have of it, the less you see. What is it?", "answer": "darkness", "hints": ["Lights remove it.", "Night is full of it.", "It hides objects from view."]},
+    {"difficulty": "Hard", "question": "What starts with an E, ends with an E, but only contains one letter?", "answer": "envelope", "hints": ["You put mail inside it.", "It is made of paper.", "The \"one letter\" is the mail inside."]},
+    {"difficulty": "Hard", "question": "I am lighter than air, but a hundred people cannot lift me. What am I?", "answer": "bubble", "hints": ["I can float.", "I pop easily.", "Soap and water make me."]},
+    {"difficulty": "Hard", "question": "What kind of room has no doors or windows?", "answer": "mushroom", "hints": ["It is a play on words.", "It grows in the ground or on wood.", "It is a fungus."]},
+    {"difficulty": "Hard", "question": "What occurs once in a year, twice in a week, but never in a day?", "answer": "e", "hints": ["Look at the spelling of the words.", "Count a specific letter.", "The letter E is in year once, week twice, and day zero times."]},
+    {"difficulty": "Hard", "question": "A cowboy rode into town on Friday. He stayed three days and left on Friday. How?", "answer": "horse named friday", "hints": ["Friday is not only a day.", "Think about the horse's name.", "He arrived and left on a horse called Friday."]},
+    {"difficulty": "Hard", "question": "What has hands but cannot clap?", "answer": "clock", "hints": ["It tells time.", "Its hands move in circles.", "It hangs on a wall or sits on a desk."]},
+    {"difficulty": "Hard", "question": "What can you catch but not throw?", "answer": "cold", "hints": ["It makes you sick.", "People say you \"catch\" it.", "You cannot literally throw it."]},
+    {"difficulty": "Hard", "question": "I am always hungry and must always be fed. The finger I touch will soon turn red. What am I?", "answer": "fire", "hints": ["I need fuel.", "Touching me burns.", "I produce heat and light."]},
+    {"difficulty": "Hard", "question": "What has a thumb and four fingers but is not alive?", "answer": "glove", "hints": ["You wear it on your hand.", "It keeps you warm.", "It matches the shape of a hand."]},
+    {"difficulty": "Hard", "question": "What building has the most stories? (Think carefully beyond the easy answer.)", "answer": "library", "hints": ["Stories means tales here.", "It is full of books.", "You borrow and return items there."]},
+    {"difficulty": "Hard", "question": "I turn once, what is out will not get in. I turn again, what is in will not get out. What am I?", "answer": "key", "hints": ["I work with locks.", "Turning me secures or opens something.", "Doors and padlocks use me."]},
+    {"difficulty": "Hard", "question": "What is cut on a table but is never eaten?", "answer": "deck of cards", "hints": ["People shuffle me.", "Games use me.", "\"Cutting\" means dividing the stack."]},
+    {"difficulty": "Hard", "question": "If there are three apples and you take away two, how many do you have?", "answer": "two", "hints": ["Focus on what YOU took.", "Not how many remain in the pile.", "You have the ones you took away."]},
+    {"difficulty": "Hard", "question": "What goes through cities and fields, but never moves?", "answer": "road", "hints": ["Vehicles travel on it.", "It connects places.", "It is paved or dirt."]},
+    {"difficulty": "Hard", "question": "I have a golden head and a golden tail, but no body. What am I?", "answer": "coin", "hints": ["It is currency.", "Heads and tails are sides.", "You flip me for decisions."]},
+    {"difficulty": "Hard", "question": "What can you keep after giving it to someone?", "answer": "word", "hints": ["You \"give\" it when you speak.", "A promise is related.", "Your word is your bond."]},
+    {"difficulty": "Hard", "question": "The more of me you take, the more you leave behind. What am I?", "answer": "footsteps", "hints": ["Walking creates me.", "Each step adds another.", "They show where you walked."]},
+    {"difficulty": "Hard", "question": "What has 88 keys but cannot open a single door?", "answer": "piano", "hints": ["It makes music.", "Black and white keys.", "It is an instrument, not a lock opener."]},
+    {"difficulty": "Hard", "question": "I am taken from a mine and shut up in a wooden case, from which I am never released, and yet I am used by almost everybody. What am I?", "answer": "pencil lead", "hints": ["Graphite is mined.", "Wood surrounds me.", "Writing uses me."]},
+    {"difficulty": "Hard", "question": "What word looks the same upside down and backward?", "answer": "swims", "hints": ["Write it in capital letters.", "Rotate the paper 180 degrees.", "S-W-I-M-S still reads the same."]},
+    {"difficulty": "Hard", "question": "A girl has as many brothers as sisters, but each brother has only half as many brothers as sisters. How many brothers and sisters are in the family?", "answer": "4 girls 3 boys", "hints": ["From a girl's view, brothers = sisters.", "From a boy's view, sisters = 2 × brothers.", "Try small numbers: 4 sisters and 3 brothers works."]},
+    {"difficulty": "Hard", "question": "What is black when you buy it, red when you use it, and gray when you throw it away?", "answer": "charcoal", "hints": ["It is used in grills or art.", "Heat changes its color.", "Ash is what remains."]},
+    {"difficulty": "Hard", "question": "I can be long or short; I can be grown or bought; I can be painted or left bare; I can be round or square. What am I?", "answer": "fingernail", "hints": ["It is part of your body.", "People manicure it.", "It grows at the end of a digit."]},
+    {"difficulty": "Hard", "question": "What has a heart that doesn't beat?", "answer": "artichoke", "hints": ["It is a vegetable.", "People eat the \"heart\" of it.", "It is not an animal organ."]},
+    {"difficulty": "Hard", "question": "I move without legs, I speak without a mouth, I rise without wings. What am I?", "answer": "smoke", "hints": ["I come from fire.", "I go upward.", "Wind can carry me."]},
+
+    # ===================== HARD — ROBLOX =====================
+    {"difficulty": "Hard", "question": "In Adopt Me, which starter pet egg was free for new players for years and hatches into common pets?", "answer": "cracked egg", "hints": ["It looks broken.", "It is the free egg, not a paid one.", "Commons like cats and dogs come from it."]},
+    {"difficulty": "Hard", "question": "In Brookhaven, what is the main open-world roleplay town that players live and drive around in called?", "answer": "brookhaven", "hints": ["The game is named after it.", "It is a roleplay city.", "Houses and jobs are there."]},
+    {"difficulty": "Hard", "question": "In Blox Fruits, what do you use to reset your fighting style, race, or fruit stats for a price?", "answer": "race reroll", "hints": ["It is related to changing your race.", "NPCs offer this service.", "People often say \"reroll\" for race."]},
+    {"difficulty": "Hard", "question": "In Murder Mystery 2, what three roles are assigned each round?", "answer": "murderer sheriff innocent", "hints": ["One kills, one hunts the killer, the rest survive.", "Guns and knives matter.", "Three distinct roles."]},
+    {"difficulty": "Hard", "question": "In Tower of Hell, what happens if you fall off a section?", "answer": "restart", "hints": ["There are no checkpoints in classic mode.", "You go back to the beginning.", "The tower is randomized each time."]},
+    {"difficulty": "Hard", "question": "In Pet Simulator, what currency do you mainly use to buy eggs and pets in the classic versions?", "answer": "coins", "hints": ["Pets earn them for you.", "They pile up as large numbers.", "Not diamonds in the very first loop."]},
+    {"difficulty": "Hard", "question": "In Jailbreak, what vehicle is the classic police car players use to chase criminals?", "answer": "police car", "hints": ["Cops spawn with access to it.", "It has lights and a siren style.", "Criminals prefer other rides."]},
+    {"difficulty": "Hard", "question": "In Arsenal, what do you call the final high-kill phase where everyone gets a special weapon?", "answer": "golden knife", "hints": ["It is a melee endgame mode.", "One specific weapon defines it.", "Last players alive often duel with it."]},
+    {"difficulty": "Hard", "question": "In Royale High, what campus is known for its castle-like school and trading plaza culture?", "answer": "royale high", "hints": ["It is the name of the game/school.", "Players roleplay as students.", "Trading accessories is huge there."]},
+    {"difficulty": "Hard", "question": "In Doors, what entity is famous for rushing down the hallway and forcing you to hide in a closet?", "answer": "rush", "hints": ["Lights flicker before it comes.", "Hiding is the main counter.", "Its name means to move fast."]},
+    {"difficulty": "Hard", "question": "In Piggy, what is the name of the main antagonistic pig character players flee from in Book 1?", "answer": "piggy", "hints": ["The game is named after this character.", "She wears a pig mask style design.", "Chapter maps revolve around escaping her."]},
+    {"difficulty": "Hard", "question": "In BedWars (Roblox), what resource is primarily mined to buy better gear at the item shop?", "answer": "iron", "hints": ["Generators produce it.", "It is the basic metal currency.", "Emeralds and diamonds come later."]},
+    {"difficulty": "Hard", "question": "In Natural Disaster Survival, what is the main goal each round?", "answer": "survive", "hints": ["Disasters hit the island.", "You do not need to fight.", "Stay alive until the round ends."]},
+    {"difficulty": "Hard", "question": "In Build a Boat for Treasure, what do you ride down the river toward?", "answer": "treasure", "hints": ["It is in the game's title.", "Your boat carries you there.", "Stages get harder along the way."]},
+    {"difficulty": "Hard", "question": "In Bee Swarm Simulator, what do you collect from flowers to progress?", "answer": "pollen", "hints": ["Bees convert it.", "It becomes honey.", "Fields of flowers are full of it."]},
+    {"difficulty": "Hard", "question": "In Da Hood, what type of game is it primarily known as?", "answer": "roleplay", "hints": ["Street culture and fighting.", "Players create characters and stories.", "It is an urban open-world experience."]},
+    {"difficulty": "Hard", "question": "In Phantom Forces, what genre best describes the gameplay?", "answer": "fps", "hints": ["First-person view.", "Guns and objectives.", "Similar to classic military shooters."]},
+    {"difficulty": "Hard", "question": "In Grow a Garden, what do players mainly plant and harvest?", "answer": "crops", "hints": ["It is a farming-style experience.", "Seeds grow over time.", "You sell what you grow."]},
+    {"difficulty": "Hard", "question": "In Fisch, what is the core gameplay loop?", "answer": "fishing", "hints": ["You use a rod.", "Different biomes have different catches.", "Rare fish are the goal."]},
+    {"difficulty": "Hard", "question": "In Steal a Brainrot, what are players trying to collect or steal?", "answer": "brainrot", "hints": ["It is in the game's title.", "Meme-style collectibles.", "The name is the objective."]},
+    {"difficulty": "Hard", "question": "In Anime Fighting Simulator or similar anime fighters, what do players usually train to increase?", "answer": "stats", "hints": ["Strength, durability, speed, etc.", "Training zones raise them.", "Combat depends on them."]},
+    {"difficulty": "Hard", "question": "In Brookhaven RP, what do players commonly buy or claim to live in?", "answer": "house", "hints": ["Roleplay homes.", "Some are free, some cost.", "Families and roommates share them."]},
+    {"difficulty": "Hard", "question": "In MM2, what weapon does the Sheriff start with?", "answer": "gun", "hints": ["It shoots the Murderer.", "Innocent players can pick it up if the Sheriff dies.", "One shot is the classic rule in many rounds."]},
+    {"difficulty": "Hard", "question": "In Tower of Hell, who creates the sections that make up each tower?", "answer": "community", "hints": ["Players submit them.", "The game randomizes a stack of them.", "Not only the developers build every piece."]},
+    {"difficulty": "Hard", "question": "In Blox Fruits, fruits are inspired by which famous anime power system?", "answer": "devil fruits", "hints": ["One Piece.", "Eating one gives powers.", "You cannot swim after eating one in the source material."]},
+    {"difficulty": "Hard", "question": "In Adopt Me, what flying pet type is generally more valuable than walk-only pets of the same rarity?", "answer": "flyable", "hints": ["It has wings or flight.", "Trading values care about this potion.", "Rideable is the other common potion."]},
+    {"difficulty": "Hard", "question": "In Jailbreak, what large crime involves breaking into a vault and escaping with bags?", "answer": "bank robbery", "hints": ["It is a building in the city.", "Police respond quickly.", "One of the classic robberies."]},
+    {"difficulty": "Hard", "question": "In Doors, what number of doors are you trying to reach in a standard run?", "answer": "100", "hints": ["It is a round number.", "The hotel has many rooms.", "Door one hundred is the classic goal."]},
+    {"difficulty": "Hard", "question": "In Pet Simulator X, what huge endgame currency or area vibe involves \"huge\" pets?", "answer": "huge", "hints": ["Pet size category.", "They are much larger than normal pets.", "Collectors chase them."]},
+    {"difficulty": "Hard", "question": "In Roblox overall, what language is used to script most experiences?", "answer": "luau", "hints": ["It started as Lua.", "Roblox's version has a specific name.", "Developers write client and server scripts in it."]},
+    {"difficulty": "Hard", "question": "In Pressure (Roblox horror), you descend through what kind of facility while avoiding entities?", "answer": "underwater", "hints": ["It is deep below.", "Hadals and rooms await.", "Think oceanic complex."]},
+    {"difficulty": "Hard", "question": "In Blade Ball, what do you do to the ball to avoid being eliminated?", "answer": "deflect", "hints": ["Click or tap at the right time.", "The ball curves toward players.", "Blocking or hitting it away saves you."]},
+    {"difficulty": "Hard", "question": "In Livetopia, the game is best described as what genre?", "answer": "roleplay", "hints": ["Jobs, homes, and social play.", "Similar to Brookhaven-style servers.", "Players act out daily life."]},
+    {"difficulty": "Hard", "question": "In Muscle Legends, what do players train to increase by lifting and fighting?", "answer": "strength", "hints": ["It is a power-progress game.", "Stats go up into huge numbers.", "Fights depend on this main stat."]},
+    {"difficulty": "Hard", "question": "In Work at a Pizza Place, what is the main job location?", "answer": "pizza place", "hints": ["It is in the title.", "You cook and deliver.", "Manager and employee roles exist."]},
+    {"difficulty": "Hard", "question": "In Flee the Facility, what are the survivors trying to do before the beast catches them?", "answer": "escape", "hints": ["Hack computers.", "Open exit doors.", "The title tells you the goal."]},
+    {"difficulty": "Hard", "question": "In Rainbow Friends, what are the colorful creatures hunting the players?", "answer": "friends", "hints": ["Each has a color and name.", "Blue, Green, Orange, etc.", "The game title names them."]},
+    {"difficulty": "Hard", "question": "In Sol's RNG, what do players mainly stand around waiting for?", "answer": "auras", "hints": ["Rare visual rolls.", "RNG is in the title.", "Different rarities pop above your head."]},
+    {"difficulty": "Hard", "question": "In Combat Warriors, the combat is primarily what style?", "answer": "melee", "hints": ["Swords and close range.", "Blocking and combos matter.", "Not primarily a gun game."]},
+    {"difficulty": "Hard", "question": "In Driving Empire, what do players collect and race?", "answer": "cars", "hints": ["Vehicles are the focus.", "Highways and tracks.", "Tuning and speed matter."]},
 ]
+
 
 # ---------------------------------------------------------------------------
 # Riddle system: curated bank + procedural generator with >500,000,000 uniques.
@@ -1455,39 +1569,122 @@ def _generate_procedural_riddle(seed: int) -> dict:
     return {"difficulty": difficulty, "question": q, "answer": str(answer), "hints": hints, "seed": seed}
 
 
-def _draw_galaxy_riddle():
-    """Curated bank first (once per uptime), then the 500M+ procedural universe."""
+def _riddle_fingerprint(question: dict) -> str:
+    """Stable id for a riddle so the same prompt is not repeated soon."""
+    q = str(question.get("question") or "").strip().casefold()
+    a = str(question.get("answer") or "").strip().casefold()
+    return f"{q}||{a}"
+
+
+def _riddle_recently_used(guild_id: int, fingerprint: str, *, within_seconds: int = 60 * 60 * 24 * 21) -> bool:
+    """True if this riddle was used in this guild within the window (default 21 days)."""
+    if guild_id is None:
+        return bool(_galaxy_riddle_last and _riddle_fingerprint(_galaxy_riddle_last) == fingerprint)
+    cutoff = time.time() - within_seconds
+    row = db.execute(
+        "SELECT 1 FROM riddle_history WHERE guild_id=? AND fingerprint=? AND used_at>=? LIMIT 1",
+        (int(guild_id), fingerprint, cutoff),
+    ).fetchone()
+    return row is not None
+
+
+def _mark_riddle_used(guild_id: int, question: dict) -> None:
+    fp = _riddle_fingerprint(question)
+    try:
+        db.execute(
+            "INSERT INTO riddle_history(guild_id, fingerprint, question, answer, difficulty, used_at) VALUES(?,?,?,?,?,?)",
+            (
+                int(guild_id or 0),
+                fp,
+                str(question.get("question") or "")[:500],
+                str(question.get("answer") or "")[:120],
+                str(question.get("difficulty") or ""),
+                time.time(),
+            ),
+        )
+        # Keep the table from growing forever: drop rows older than 60 days.
+        db.execute("DELETE FROM riddle_history WHERE used_at < ?", (time.time() - 60 * 86400,))
+        db.commit()
+    except Exception:
+        logger.exception("Could not record riddle history")
+
+
+def _draw_galaxy_riddle(guild_id: int = None):
+    """Prefer unused curated riddles (hard-heavy), then procedural. Avoid recent repeats."""
     global _galaxy_riddle_deck, _galaxy_riddle_last
-    # First launch (or after explicit reset): load the hand-crafted bank once.
-    if not _galaxy_riddle_deck and _galaxy_riddle_last is None:
-        _galaxy_riddle_deck = list(GALAXY_QUESTIONS)
-        random.shuffle(_galaxy_riddle_deck)
 
-    if _galaxy_riddle_deck:
+    def _accept(q: dict) -> bool:
+        if not q:
+            return False
+        fp = _riddle_fingerprint(q)
+        if guild_id is not None and _riddle_recently_used(guild_id, fp):
+            return False
+        # Also skip exact same as the very last one shown (any guild / process).
+        if _galaxy_riddle_last and _riddle_fingerprint(_galaxy_riddle_last) == fp:
+            return False
+        return True
+
+    # Rebuild deck when empty: shuffle with Hard riddles weighted more often.
+    if not _galaxy_riddle_deck:
+        hard = [q for q in GALAXY_QUESTIONS if str(q.get("difficulty", "")).lower() == "hard"]
+        medium = [q for q in GALAXY_QUESTIONS if str(q.get("difficulty", "")).lower() == "medium"]
+        easy = [q for q in GALAXY_QUESTIONS if str(q.get("difficulty", "")).lower() == "easy"]
+        # Weight: ~55% hard, 30% medium, 15% easy by repeating hard entries in the pool.
+        weighted = hard * 3 + medium * 2 + easy
+        random.shuffle(weighted)
+        _galaxy_riddle_deck = [dict(q) for q in weighted]
+
+    # Try curated deck first, skipping recently used.
+    attempts = len(_galaxy_riddle_deck) + 8
+    while _galaxy_riddle_deck and attempts > 0:
+        attempts -= 1
         question = _galaxy_riddle_deck.pop()
-        _galaxy_riddle_last = question
-        return question
+        if _accept(question):
+            _galaxy_riddle_last = question
+            if guild_id is not None:
+                _mark_riddle_used(guild_id, question)
+            return question
 
-    # Curated bank exhausted — generate from the huge procedural space.
-    # Mix in a curated riddle occasionally so classics still appear.
-    if random.random() < 0.08:
-        question = random.choice(GALAXY_QUESTIONS).copy()
-        _galaxy_riddle_last = question
-        return question
+    # Deck exhausted or all recent — try a random curated that is still fresh.
+    shuffled = list(GALAXY_QUESTIONS)
+    random.shuffle(shuffled)
+    # Prefer hard when scanning the full bank.
+    shuffled.sort(key=lambda q: 0 if str(q.get("difficulty", "")).lower() == "hard" else 1)
+    for question in shuffled:
+        q = dict(question)
+        if _accept(q):
+            _galaxy_riddle_last = q
+            if guild_id is not None:
+                _mark_riddle_used(guild_id, q)
+            return q
 
-    for _ in range(16):
-        seed = random.randrange(RIDDLE_UNIVERSE_SIZE)
-        if seed not in _galaxy_riddle_used_seeds:
-            break
-    else:
-        seed = random.randrange(RIDDLE_UNIVERSE_SIZE)
-    _galaxy_riddle_used_seeds.add(seed)
-    if len(_galaxy_riddle_used_seeds) > 50000:
-        # Bound memory; the theoretical pool is still RIDDLE_UNIVERSE_SIZE.
-        _galaxy_riddle_used_seeds.clear()
+    # Procedural fallback with unused seeds (harder bias via seed difficulty helper).
+    for _ in range(48):
+        # Bias seeds toward hard buckets (seed % 10 >= 8 is Hard in the generator).
+        if random.random() < 0.55:
+            seed = random.randrange(RIDDLE_UNIVERSE_SIZE // 10) * 10 + random.choice([8, 9])
+        else:
+            seed = random.randrange(RIDDLE_UNIVERSE_SIZE)
+        if seed in _galaxy_riddle_used_seeds:
+            continue
+        _galaxy_riddle_used_seeds.add(seed)
+        if len(_galaxy_riddle_used_seeds) > 50000:
+            _galaxy_riddle_used_seeds.clear()
+        question = _generate_procedural_riddle(seed)
+        if _accept(question):
+            _galaxy_riddle_last = question
+            if guild_id is not None:
+                _mark_riddle_used(guild_id, question)
+            return question
+
+    # Absolute last resort.
+    seed = random.randrange(RIDDLE_UNIVERSE_SIZE)
     question = _generate_procedural_riddle(seed)
     _galaxy_riddle_last = question
+    if guild_id is not None:
+        _mark_riddle_used(guild_id, question)
     return question
+
 
 
 
@@ -3408,6 +3605,70 @@ async def _handle_riddle_guess(channel, author, guess_text, message=None):
         "dozens": ["dozen", "12", "twelve"],
         "glove": ["gloves", "a glove"],
         "gloves": ["glove", "a glove"],
+        "seven": ["7", "vii"],
+        "remove s": ["take away s", "drop the s", "delete s", "remove the s", "seven without s"],
+        "all of them": ["all", "every month", "all 12", "all twelve", "12"],
+        "all married": ["they are married", "married", "no single people", "everyone is married"],
+        "horse named friday": ["friday the horse", "his horse was friday", "horse friday", "a horse named friday"],
+        "photograph": ["photo", "picture", "a photograph", "camera photo"],
+        "teapot": ["tea pot", "a teapot"],
+        "mount everest": ["everest", "mt everest", "mt. everest"],
+        "what": ["the word what"],
+        "tea bag": ["teabag", "a tea bag"],
+        "sponge": ["a sponge"],
+        "bed": ["a bed"],
+        "corn on the cob": ["corn", "corncob", "corn cob"],
+        "cloud": ["a cloud", "clouds"],
+        "hiccups": ["hiccup", "he had hiccups"],
+        "battery": ["a battery"],
+        "bottle": ["a bottle"],
+        "envelope": ["an envelope"],
+        "bubble": ["a bubble", "soap bubble"],
+        "mushroom": ["a mushroom"],
+        "e": ["letter e", "the letter e"],
+        "charcoal": ["coal", "char coal"],
+        "fingernail": ["nail", "finger nail", "nails"],
+        "artichoke": ["artichoke heart", "an artichoke"],
+        "smoke": ["a smoke"],
+        "cracked egg": ["cracked", "free egg", "starter egg"],
+        "brookhaven": ["brookhaven rp", "brook haven"],
+        "race reroll": ["reroll", "race roll", "reroll race"],
+        "murderer sheriff innocent": ["murderer, sheriff, innocent", "sheriff murderer innocent", "innocent murderer sheriff", "murderer innocent sheriff"],
+        "restart": ["start over", "go back to start", "reset", "begin again"],
+        "coins": ["coin", "pet coins"],
+        "police car": ["cop car", "police vehicle"],
+        "golden knife": ["gold knife", "knife phase"],
+        "royale high": ["rh", "royalehigh"],
+        "rush": ["the rush", "rush entity"],
+        "piggy": ["piggy character", "mrs piggy"],
+        "iron": ["iron ingots", "iron bars"],
+        "survive": ["survival", "stay alive"],
+        "treasure": ["the treasure"],
+        "pollen": ["flower pollen"],
+        "roleplay": ["rp", "role play"],
+        "fps": ["first person shooter", "first-person shooter", "shooter"],
+        "crops": ["plants", "vegetables", "produce"],
+        "fishing": ["catch fish", "fish"],
+        "brainrot": ["brain rots", "brainrots"],
+        "stats": ["stat", "power", "attributes"],
+        "house": ["home", "a house", "houses"],
+        "gun": ["revolver", "pistol", "sheriff gun"],
+        "community": ["players", "user created", "player made"],
+        "devil fruits": ["devil fruit", "one piece fruits"],
+        "flyable": ["fly", "flying", "fly potion", "flyable pet"],
+        "bank robbery": ["bank", "the bank", "rob the bank", "bank heist"],
+        "100": ["one hundred", "door 100", "door hundred"],
+        "huge": ["huge pets", "huges"],
+        "luau": ["lua", "roblox lua"],
+        "underwater": ["underwater facility", "ocean facility", "hadal"],
+        "deflect": ["parry", "hit the ball", "click"],
+        "strength": ["power", "muscle"],
+        "pizza place": ["pizza", "the pizza place"],
+        "escape": ["flee", "get out"],
+        "friends": ["rainbow friends", "the friends"],
+        "auras": ["aura", "rolls"],
+        "melee": ["sword fighting", "close combat"],
+        "cars": ["vehicles", "car"],
     }
     accepted = {_normalize_riddle_answer(expected)}
     accepted.update(_normalize_riddle_answer(x) for x in answer_aliases.get(expected, []))
@@ -3521,7 +3782,7 @@ async def _post_galaxy_riddle(guild, channel, hint_limit=3, ping_role=True):
         except (discord.Forbidden, discord.HTTPException):
             logger.exception("Could not post the previous riddle answer.")
 
-    question = _draw_galaxy_riddle()
+    question = _draw_galaxy_riddle(guild.id)
     hint_limit = max(1, min(int(hint_limit), len(question.get("hints", []))))
     active_galaxy_questions[guild.id] = {
         **question, "hints_used": 0, "wrong_guesses": 0, "message_id": None,
@@ -4248,15 +4509,28 @@ async def galaxy_withdraw(ctx, amount: str):
     ))
 
 
+def _next_utc_midnight_ts():
+    """Unix timestamp for the next 00:00 UTC (when daily rob attempts reset)."""
+    now = datetime.now(timezone.utc)
+    tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(tomorrow.timestamp())
+
+
 @bot.command(name="rob")
 @commands.guild_only()
 @commands.cooldown(1, 5, commands.BucketType.user)
 async def galaxy_rob(ctx, member: FlexibleMember):
     """Try to rob another member's WALLET. Limit: 3 attempts per day."""
     if member.bot:
-        return await ctx.send("Bots don't carry coins, so there's nothing to rob.")
+        return await ctx.send(embed=build_galaxy_embed(
+            "Bots don't carry coins — there's nothing to take.",
+            title="GALAXY  /  ROB", color=WARN_COLOR, footer="GALAXY  ·  CASINO",
+        ))
     if member.id == ctx.author.id:
-        return await ctx.send("You can't rob yourself.")
+        return await ctx.send(embed=build_galaxy_embed(
+            "You can't rob yourself.",
+            title="GALAXY  /  ROB", color=WARN_COLOR, footer="GALAXY  ·  CASINO",
+        ))
 
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     unlimited = ROB_UNLIMITED_ROLE_ID in member_role_ids(ctx.author)
@@ -4264,36 +4538,47 @@ async def galaxy_rob(ctx, member: FlexibleMember):
     status = result["status"]
 
     if status == "limit":
+        reset_ts = _next_utc_midnight_ts()
         return await ctx.send(embed=build_galaxy_embed(
-            f"{ctx.author.mention} you've already used all **{ROB_DAILY_LIMIT}** of your rob attempts today.\n"
-            "Come back after the daily reset (00:00 UTC).",
+            f"{ctx.author.mention} you're out of rob attempts for today.\n\n"
+            f"**Used:** {ROB_DAILY_LIMIT}/{ROB_DAILY_LIMIT}\n"
+            f"**Resets:** <t:{reset_ts}:R> · <t:{reset_ts}:t> UTC\n\n"
+            f"Attempts refresh every day at **00:00 UTC**.",
             title="GALAXY  /  ROB LIMIT", color=WARN_COLOR, footer="GALAXY  ·  CASINO",
         ))
     if status == "robber_poor":
-        return await ctx.send(
-            f"You need at least **{ROB_MIN_ROBBER_WALLET:,}** coins in your wallet to try a rob "
-            f"(you have **{result['wallet']:,}**). This didn't use an attempt."
-        )
+        return await ctx.send(embed=build_galaxy_embed(
+            f"You need at least **{ROB_MIN_ROBBER_WALLET:,}** in your wallet to attempt a rob.\n\n"
+            f"**Your wallet:** {result['wallet']:,}\n"
+            f"This did **not** use an attempt.",
+            title="GALAXY  /  ROB", color=WARN_COLOR, footer="GALAXY  ·  CASINO",
+        ))
     if status == "victim_poor":
-        return await ctx.send(
-            f"{member.mention} doesn't have enough in their wallet to be worth robbing "
-            f"(they need at least **{ROB_MIN_VICTIM_WALLET:,}**). This didn't use an attempt."
-        )
+        return await ctx.send(embed=build_galaxy_embed(
+            f"{member.mention} doesn't have enough in their wallet.\n\n"
+            f"Victims need at least **{ROB_MIN_VICTIM_WALLET:,}** coins on hand.\n"
+            f"This did **not** use an attempt.",
+            title="GALAXY  /  ROB", color=WARN_COLOR, footer="GALAXY  ·  CASINO",
+        ))
 
     left = result["left"]
-    attempts_text = "Rob attempts left today: **unlimited**" if left is None else f"Rob attempts left today: **{left}/{ROB_DAILY_LIMIT}**"
+    if left is None:
+        attempts_text = "**Attempts left:** unlimited"
+    else:
+        attempts_text = f"**Attempts left:** {left}/{ROB_DAILY_LIMIT}"
+
     if status == "success":
         panel = build_galaxy_embed(
             f"🦹 {ctx.author.mention} robbed {member.mention} and got away with "
             f"**{result['amount']:,}** Galaxy Coins!\n\n"
-            f"Your wallet: **{result['wallet']:,}**\n{attempts_text}",
+            f"**Your wallet:** {result['wallet']:,}\n{attempts_text}",
             title="GALAXY  /  ROB SUCCESS", color=SUCCESS_COLOR, footer="GALAXY  ·  CASINO",
         )
     else:
         panel = build_galaxy_embed(
-            f"🚨 {ctx.author.mention} got caught trying to rob {member.mention} and paid them a fine of "
-            f"**{result['amount']:,}** Galaxy Coins.\n\n"
-            f"Your wallet: **{result['wallet']:,}**\n{attempts_text}",
+            f"🚨 {ctx.author.mention} got caught trying to rob {member.mention}.\n"
+            f"Fine paid to them: **{result['amount']:,}** Galaxy Coins.\n\n"
+            f"**Your wallet:** {result['wallet']:,}\n{attempts_text}",
             title="GALAXY  /  ROB FAILED", color=ERROR_COLOR, footer="GALAXY  ·  CASINO",
         )
     await ctx.send(embed=panel)
