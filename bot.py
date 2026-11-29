@@ -6207,177 +6207,6 @@ async def botinfo(ctx):
     await ctx.send(embed=embed)
 
 
-@bot.command(name="poll")
-@commands.cooldown(1, 10, commands.BucketType.user)
-@commands.guild_only()
-async def poll(ctx, *, question_and_options: str = None):
-    """Create a real Discord poll with a timer.
-
-    Examples:
-      +poll "whos better" "larper" "spiderman"
-      +poll 24h "who is the best moderator" "spiderman" "larper"
-      +poll Question? | Option A | Option B
-      +poll Should we do this?          (Yes / No, 24h)
-    """
-    if not question_and_options or not question_and_options.strip():
-        return await ctx.send(
-            f"Usage:\n"
-            f"`{PREFIX}poll \"question\" \"option 1\" \"option 2\"`\n"
-            f"`{PREFIX}poll 24h \"question\" \"option 1\" \"option 2\"`\n"
-            f"`{PREFIX}poll Question? | Option A | Option B`\n"
-            f"`{PREFIX}poll Should we do this?`  (Yes/No)\n\n"
-            f"Timer options: `1h` `4h` `8h` `24h` `3d` `7d` (default **24h**)."
-        )
-
-    raw = question_and_options.strip()
-
-    # Discord native polls only allow these durations (in hours).
-    ALLOWED_HOURS = (1, 4, 8, 24, 72, 168)
-
-    def _snap_hours(hours: float) -> int:
-        hours = max(1, int(round(hours)))
-        return min(ALLOWED_HOURS, key=lambda h: abs(h - hours))
-
-    duration_hours = 24  # default
-    duration_token = None
-
-    # Pull an optional duration from the start or end (1h, 24h, 3d, 7days, etc.)
-    duration_match = re.match(
-        r"^(?P<dur>\d+(?:\.\d+)?\s*(?:h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|m|min|mins|minute|minutes))\s+(.+)$",
-        raw,
-        flags=re.I,
-    )
-    if duration_match:
-        duration_token = duration_match.group("dur")
-        raw = duration_match.group(2).strip()
-    else:
-        duration_match = re.match(
-            r"^(.+?)\s+(?P<dur>\d+(?:\.\d+)?\s*(?:h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks))$",
-            raw,
-            flags=re.I,
-        )
-        if duration_match:
-            # only treat as duration if it isn't the only "option"
-            duration_token = duration_match.group("dur")
-            raw = duration_match.group(1).strip()
-
-    if duration_token:
-        try:
-            seconds = parse_duration_seconds(duration_token)
-            duration_hours = _snap_hours(seconds / 3600)
-        except ValueError:
-            duration_hours = 24
-
-    # Parse quoted arguments: "question" "opt1" "opt2"
-    question = None
-    options = []
-    try:
-        import shlex
-        tokens = shlex.split(raw)
-    except ValueError:
-        tokens = []
-
-    if len(tokens) >= 2 and (
-        (raw.startswith('"') or raw.startswith("'"))
-        or (raw.count('"') >= 2 or raw.count("'") >= 2)
-    ):
-        question = tokens[0]
-        options = [t for t in tokens[1:] if t.strip()][:10]
-    elif "|" in raw:
-        parts = [p.strip() for p in raw.split("|") if p.strip()]
-        if parts:
-            question = parts[0]
-            options = parts[1:10]
-    elif len(tokens) >= 3:
-        # Unquoted multi-word is ambiguous; treat first token as question only if
-        # remaining tokens look like single-word options: +poll better larper spiderman
-        # Prefer: first token question, rest options when all options are single tokens.
-        question = tokens[0]
-        options = tokens[1:10]
-    else:
-        question = raw
-        options = []
-
-    if not question:
-        return await ctx.send("I need a question for the poll.")
-
-    question = question.strip().strip('"').strip("'")
-    options = [o.strip().strip('"').strip("'") for o in options if o and o.strip()]
-
-    if len(options) < 2:
-        options = ["Yes", "No"]
-
-    # Native Discord poll limits
-    if len(question) > 300:
-        return await ctx.send("Keep the question under **300** characters.")
-    if len(options) > 10:
-        return await ctx.send("Discord polls support at most **10** options.")
-    for opt in options:
-        if len(opt) > 55:
-            return await ctx.send(
-                f"Each option must be **55 characters or fewer** (Discord limit).\n"
-                f"Too long: `{opt[:60]}…`"
-            )
-        if not opt:
-            return await ctx.send("Options can’t be empty.")
-
-    # Prefer real Discord polls (looks native + has a built-in timer).
-    if hasattr(discord, "Poll"):
-        try:
-            poll_obj = discord.Poll(
-                question=question[:300],
-                duration=timedelta(hours=duration_hours),
-                multiple=False,
-            )
-            for opt in options:
-                poll_obj.add_answer(text=opt[:55])
-            # Try to hide the invoke message for a cleaner poll post
-            try:
-                await ctx.message.delete()
-            except (discord.Forbidden, discord.HTTPException):
-                pass
-            await ctx.send(poll=poll_obj)
-            return
-        except TypeError:
-            # Older discord.py signature differences — try hours as int
-            try:
-                poll_obj = discord.Poll(question=question[:300], duration=duration_hours)
-                for opt in options:
-                    poll_obj.add_answer(text=opt[:55])
-                try:
-                    await ctx.message.delete()
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
-                await ctx.send(poll=poll_obj)
-                return
-            except Exception:
-                logger.exception("Native poll creation failed; falling back to reaction poll")
-        except Exception:
-            logger.exception("Native poll creation failed; falling back to reaction poll")
-
-    # Fallback: reaction poll with visible timer in the embed
-    number_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
-    ends_at = discord.utils.utcnow() + timedelta(hours=duration_hours)
-    lines = [f"**{discord.utils.escape_markdown(question)}**", ""]
-    for i, opt in enumerate(options):
-        lines.append(f"{number_emojis[i]}  {discord.utils.escape_markdown(opt[:100])}")
-    lines.append("")
-    lines.append(f"⏱ Ends {discord.utils.format_dt(ends_at, style='R')} · closes <t:{int(ends_at.timestamp())}:f>")
-    embed = discord.Embed(
-        title="GALAXY  /  POLL",
-        description="\n".join(lines),
-        color=GALAXY_ACCENT,
-        timestamp=discord.utils.utcnow(),
-    )
-    embed.set_footer(text=f"Poll by {ctx.author}  ·  react to vote  ·  {duration_hours}h")
-    msg = await ctx.send(embed=embed)
-    for i in range(len(options)):
-        try:
-            await msg.add_reaction(number_emojis[i])
-        except (discord.Forbidden, discord.HTTPException):
-            break
-
-
 @bot.command(name="remind", aliases=["remindme"])
 @commands.cooldown(1, 5, commands.BucketType.user)
 async def remind(ctx, duration: str = None, *, text: str = None):
@@ -7369,6 +7198,17 @@ async def help(ctx):
         inline=False,
     )
     embed.add_field(
+        name="CASINO & FUN",
+        value=(
+            f"`{PREFIX}casino` full game list\n"
+            f"`{PREFIX}blackjack` `{PREFIX}roulette` `{PREFIX}crash` `{PREFIX}mines` `{PREFIX}hilo` `{PREFIX}wheel`\n"
+            f"`{PREFIX}work` (30m)  `{PREFIX}weekly`  `{PREFIX}8ball`  `{PREFIX}choose a | b | c`  `{PREFIX}afk [reason]`\n"
+            f"`{PREFIX}modstats @user` (Perm 1+)\n"
+            f"`{PREFIX}poll \"question\" \"opt1\" \"opt2\" ...` (up to 10 options, `--multi` for multiple choice)"
+        ),
+        inline=False,
+    )
+    embed.add_field(
         name="CODE DROPS & POKER",
         value=(
             f"`{PREFIX}code [amount]` (Trial Director+) — drops a code; first person to type it wins coins.\n"
@@ -7514,6 +7354,1156 @@ async def on_command_error(ctx, error):
                 f"\nUser: {ctx.author} (`{ctx.author.id}`)"
                 f"\nError: `{discord.utils.escape_markdown(str(original)[:700])}`"
             )
+
+
+# #############################################################################
+# PART 1: ADD-ONS (work, weekly, blackjack, 8ball, choose, afk, modstats)
+# #############################################################################
+MEMBER_ALLOWED_COMMANDS.update({
+    "work", "weekly", "blackjack", "bj", "8ball", "eightball", "choose", "afk",
+})
+
+# ---------------------------------------------------------------------------
+# Persistent cooldowns (survive restarts, unlike commands.cooldown)
+# ---------------------------------------------------------------------------
+db.execute("""CREATE TABLE IF NOT EXISTS cooldowns (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    last_at REAL NOT NULL,
+    PRIMARY KEY (guild_id, user_id, kind)
+)""")
+db.commit()
+
+
+def cooldown_remaining(guild_id, user_id, kind, seconds):
+    row = db.execute(
+        "SELECT last_at FROM cooldowns WHERE guild_id=? AND user_id=? AND kind=?",
+        (guild_id, user_id, kind),
+    ).fetchone()
+    if not row:
+        return 0
+    return max(0.0, seconds - (time.time() - float(row[0])))
+
+
+def start_cooldown(guild_id, user_id, kind):
+    db.execute(
+        "INSERT INTO cooldowns(guild_id,user_id,kind,last_at) VALUES(?,?,?,?) "
+        "ON CONFLICT(guild_id,user_id,kind) DO UPDATE SET last_at=excluded.last_at",
+        (guild_id, user_id, kind, time.time()),
+    )
+    db.commit()
+
+
+def fmt_remaining(seconds):
+    seconds = int(seconds)
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if mins:
+        parts.append(f"{mins}m")
+    if secs and not days and not hours:
+        parts.append(f"{secs}s")
+    return " ".join(parts) or "0s"
+
+
+# ---------------------------------------------------------------------------
+# +work / +weekly
+# ---------------------------------------------------------------------------
+WORK_COOLDOWN_SECONDS = 30 * 60
+WORK_MIN, WORK_MAX = 150, 400
+WEEKLY_COOLDOWN_SECONDS = 7 * 86400
+WEEKLY_MIN, WEEKLY_MAX = 1500, 2500
+WORK_JOBS = (
+    "mined asteroids for a shady space corporation",
+    "delivered cosmic pizza to a black hole",
+    "repaired a satellite dish in zero gravity",
+    "walked a very large alien dog",
+    "stole a Galacticrot and sold it on the black market",
+    "debugged the mothership's wifi",
+    "cleaned the windows of a space station",
+    "guarded the server vault all night",
+)
+
+
+@bot.command(name="work")
+@commands.guild_only()
+async def galaxy_work(ctx):
+    """Earn some Galaxy Coins. Available every 30 minutes."""
+    left = cooldown_remaining(ctx.guild.id, ctx.author.id, "work", WORK_COOLDOWN_SECONDS)
+    if left > 0:
+        return await ctx.send(f"You're worn out. You can work again in **{fmt_remaining(left)}**.")
+    reward = random.randint(WORK_MIN, WORK_MAX)
+    start_cooldown(ctx.guild.id, ctx.author.id, "work")
+    change_coins(ctx.guild.id, ctx.author.id, reward)
+    embed = build_galaxy_embed(
+        f"{ctx.author.mention} {random.choice(WORK_JOBS)} and earned **+{reward:,}** Galaxy Coins.\n"
+        f"Balance: **{get_coin_balance(ctx.guild.id, ctx.author.id):,}**",
+        title="GALAXY  /  WORK", color=SUCCESS_COLOR, footer="GALAXY  ·  COINS",
+    )
+    coin_file = apply_galaxy_coin_icon(embed)
+    if coin_file:
+        await ctx.send(embed=embed, file=coin_file)
+    else:
+        await ctx.send(embed=embed)
+
+
+@bot.command(name="weekly")
+@commands.guild_only()
+async def galaxy_weekly(ctx):
+    """Claim a bigger reward once every 7 days."""
+    left = cooldown_remaining(ctx.guild.id, ctx.author.id, "weekly", WEEKLY_COOLDOWN_SECONDS)
+    if left > 0:
+        return await ctx.send(f"Your weekly reward isn't ready yet. Come back in **{fmt_remaining(left)}**.")
+    reward = random.randint(WEEKLY_MIN, WEEKLY_MAX)
+    start_cooldown(ctx.guild.id, ctx.author.id, "weekly")
+    change_coins(ctx.guild.id, ctx.author.id, reward)
+    embed = build_galaxy_embed(
+        f"🎁 {ctx.author.mention} claimed their weekly reward!\n\n"
+        f"**+{reward:,}** Galaxy Coins\n"
+        f"Balance: **{get_coin_balance(ctx.guild.id, ctx.author.id):,}**",
+        title="GALAXY  /  WEEKLY", color=SUCCESS_COLOR, footer="GALAXY  ·  COINS",
+    )
+    coin_file = apply_galaxy_coin_icon(embed)
+    if coin_file:
+        await ctx.send(embed=embed, file=coin_file)
+    else:
+        await ctx.send(embed=embed)
+
+
+# ---------------------------------------------------------------------------
+# +blackjack
+# Hit / Stand buttons. Win pays 2x, blackjack pays 2.5x, push returns the bet.
+# ---------------------------------------------------------------------------
+blackjack_busy = set()  # (guild_id, user_id)
+
+
+def _bj_value(hand):
+    total = sum(min(rank, 10) for rank, _ in hand)
+    if any(rank == 1 for rank, _ in hand) and total + 10 <= 21:
+        total += 10
+    return total
+
+
+def _bj_card(card):
+    label = {1: "A", 11: "J", 12: "Q", 13: "K"}.get(card[0], str(card[0]))
+    return f"`{label}{POKER_SUITS[card[1]]}`"
+
+
+def _bj_hand_text(hand):
+    return "  ".join(_bj_card(c) for c in hand)
+
+
+class BlackjackView(discord.ui.View):
+    def __init__(self, player, guild_id, bet):
+        super().__init__(timeout=90)
+        self.player = player
+        self.guild_id = guild_id
+        self.bet = bet
+        self.deck = [(r, s) for r in range(1, 14) for s in range(4)]
+        random.shuffle(self.deck)
+        self.hand = [self.deck.pop(), self.deck.pop()]
+        self.dealer = [self.deck.pop(), self.deck.pop()]
+        self.done = False
+        self.message = None
+
+    @property
+    def natural(self):
+        return len(self.hand) == 2 and _bj_value(self.hand) == 21
+
+    def build(self, reveal=False, result=None, color=None):
+        if reveal:
+            dealer_line = f"{_bj_hand_text(self.dealer)}  (**{_bj_value(self.dealer)}**)"
+        else:
+            dealer_line = f"{_bj_card(self.dealer[0])}  `❔`"
+        text = (
+            f"🃏 {self.player.mention} bet **{self.bet:,}** Galaxy Coins\n\n"
+            f"**Your hand** (**{_bj_value(self.hand)}**)\n{_bj_hand_text(self.hand)}\n\n"
+            f"**Dealer**\n{dealer_line}"
+        )
+        if result:
+            text += f"\n\n{result}"
+        return build_galaxy_embed(
+            text, title="GALAXY  /  BLACKJACK", color=color or GALAXY_ACCENT, footer="GALAXY  ·  CASINO",
+        )
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.player.id:
+            await interaction.response.send_message("This isn't your hand.", ephemeral=True)
+            return False
+        return True
+
+    async def _edit(self, interaction, embed, view):
+        if interaction is not None:
+            await interaction.response.edit_message(embed=embed, view=view)
+        elif self.message is not None:
+            try:
+                await self.message.edit(embed=embed, view=view)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
+
+    async def settle(self, interaction=None):
+        if self.done:
+            return
+        self.done = True
+        self.stop()
+        blackjack_busy.discard((self.guild_id, self.player.id))
+
+        mine = _bj_value(self.hand)
+        if mine <= 21:
+            while _bj_value(self.dealer) < 17:
+                self.dealer.append(self.deck.pop())
+        theirs = _bj_value(self.dealer)
+        dealer_natural = len(self.dealer) == 2 and theirs == 21
+
+        if mine > 21:
+            payout, text, color = 0, f"**Bust!** You lost **-{self.bet:,}**.", ERROR_COLOR
+        elif self.natural and not dealer_natural:
+            payout = self.bet * 5 // 2
+            text, color = f"**Blackjack!** Paid **2.5x** (**+{payout - self.bet:,}**).", SUCCESS_COLOR
+        elif theirs > 21 or mine > theirs:
+            payout = self.bet * 2
+            text, color = f"**You win!** Paid **2x** (**+{self.bet:,}**).", SUCCESS_COLOR
+        elif mine == theirs:
+            payout, text, color = self.bet, "**Push.** Your bet was returned.", WARN_COLOR
+        else:
+            payout, text, color = 0, f"**Dealer wins.** You lost **-{self.bet:,}**.", ERROR_COLOR
+
+        if payout:
+            try:
+                change_coins(self.guild_id, self.player.id, payout)
+            except Exception:
+                logger.exception("Blackjack payout failed for %s", self.player.id)
+                text += "\n⚠️ The payout hit a database error. Please tell staff."
+        text += f"\nBalance: **{get_coin_balance(self.guild_id, self.player.id):,}**"
+        await self._edit(interaction, self.build(reveal=True, result=text, color=color), None)
+
+    async def on_timeout(self):
+        # Treat an abandoned hand as a stand so coins are never stuck in limbo.
+        await self.settle(None)
+
+    @discord.ui.button(label="Hit", emoji="➕", style=discord.ButtonStyle.primary)
+    async def hit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            return await interaction.response.send_message("This hand is over.", ephemeral=True)
+        self.hand.append(self.deck.pop())
+        if _bj_value(self.hand) >= 21:
+            return await self.settle(interaction)
+        await interaction.response.edit_message(embed=self.build(), view=self)
+
+    @discord.ui.button(label="Stand", emoji="✋", style=discord.ButtonStyle.secondary)
+    async def stand(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            return await interaction.response.send_message("This hand is over.", ephemeral=True)
+        await self.settle(interaction)
+
+
+@bot.command(name="blackjack", aliases=["bj"])
+@commands.guild_only()
+@commands.cooldown(1, 3, commands.BucketType.user)
+async def galaxy_blackjack(ctx, amount: str):
+    """Play blackjack against the dealer. +bj 500 / +bj all"""
+    key = (ctx.guild.id, ctx.author.id)
+    if key in blackjack_busy:
+        return await ctx.send("You already have a blackjack hand in progress.")
+    try:
+        bet = parse_coin_amount(amount, current_balance=get_coin_balance(ctx.guild.id, ctx.author.id))
+    except ValueError:
+        return await ctx.send(f"Enter a valid bet (example: `{PREFIX}bj 500`, `{PREFIX}bj all`).")
+    if bet < 1:
+        return await ctx.send("Minimum bet is **1 Galaxy Coin**.")
+    if bet > MAX_SQLITE_INT // 3:
+        return await ctx.send("That bet is too large for blackjack.")
+    success, balance = spend_coins(ctx.guild.id, ctx.author.id, bet)
+    if not success:
+        return await ctx.send(f"You only have **{balance:,} Galaxy Coins**.")
+
+    blackjack_busy.add(key)
+    view = BlackjackView(ctx.author, ctx.guild.id, bet)
+    try:
+        view.message = await ctx.send(embed=view.build(), view=view)
+    except Exception:
+        # Couldn't even post the hand: give the stake back.
+        blackjack_busy.discard(key)
+        change_coins(ctx.guild.id, ctx.author.id, bet)
+        raise
+    if view.natural:
+        await view.settle(None)
+
+
+# ---------------------------------------------------------------------------
+# +8ball and +choose
+# ---------------------------------------------------------------------------
+EIGHT_BALL_ANSWERS = (
+    "It is certain.", "Without a doubt.", "Yes, definitely.", "Most likely.",
+    "Signs point to yes.", "Ask again later.", "Cannot predict now.",
+    "Better not tell you now.", "Don't count on it.", "My sources say no.",
+    "Very doubtful.", "Outlook not so good.",
+)
+
+
+@bot.command(name="8ball", aliases=["eightball"])
+@commands.cooldown(1, 3, commands.BucketType.user)
+async def eight_ball(ctx, *, question: str = None):
+    if not question or not question.strip():
+        return await ctx.send(f"Ask me something. Example: `{PREFIX}8ball will I win the next riddle?`")
+    await ctx.send(embed=build_galaxy_embed(
+        f"🎱 **{discord.utils.escape_markdown(question[:200])}**\n\n{random.choice(EIGHT_BALL_ANSWERS)}",
+        title="GALAXY  /  8BALL", color=GALAXY_ACCENT, footer="GALAXY  ·  FUN",
+    ))
+
+
+@bot.command(name="choose", aliases=["pick"])
+@commands.cooldown(1, 3, commands.BucketType.user)
+async def choose(ctx, *, options: str = None):
+    """+choose pizza | tacos | sushi   (or comma separated)"""
+    if not options:
+        return await ctx.send(f"Give me options. Example: `{PREFIX}choose pizza | tacos | sushi`")
+    sep = "|" if "|" in options else ","
+    choices = [o.strip() for o in options.split(sep) if o.strip()]
+    if len(choices) < 2:
+        return await ctx.send("I need at least **two** options to choose between.")
+    await ctx.send(embed=build_galaxy_embed(
+        f"I choose **{discord.utils.escape_markdown(random.choice(choices)[:200])}**.",
+        title="GALAXY  /  CHOOSE", color=GALAXY_ACCENT, footer="GALAXY  ·  FUN",
+    ))
+
+
+# ---------------------------------------------------------------------------
+# +afk  (uses its own on_message listener, so your existing on_message is untouched)
+# ---------------------------------------------------------------------------
+afk_users = {}  # (guild_id, user_id) -> (reason, since_timestamp)
+
+
+@bot.command(name="afk")
+@commands.guild_only()
+async def afk_cmd(ctx, *, reason: str = "AFK"):
+    reason = discord.utils.escape_mentions(reason.strip() or "AFK")[:150]
+    afk_users[(ctx.guild.id, ctx.author.id)] = (reason, time.time())
+    await ctx.send(f"💤 {ctx.author.mention} is now AFK: {reason}")
+
+
+async def _afk_listener(message):
+    if message.guild is None or message.author.bot:
+        return
+    key = (message.guild.id, message.author.id)
+    if key in afk_users and not message.content.lower().startswith(f"{PREFIX}afk"):
+        _, since = afk_users.pop(key)
+        try:
+            await send_panel(
+                message.channel,
+                f"👋 Welcome back {message.author.mention}. I removed your AFK "
+                f"(gone for {fmt_remaining(time.time() - since)}).",
+                title="GALAXY  /  AFK", delete_after=10,
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    notices, seen = [], set()
+    for user in message.mentions:
+        entry = afk_users.get((message.guild.id, user.id))
+        if entry and user.id not in seen and user.id != message.author.id:
+            seen.add(user.id)
+            notices.append(f"**{discord.utils.escape_markdown(user.display_name)}** is AFK: {entry[0]} "
+                           f"(since {fmt_remaining(time.time() - entry[1])} ago)")
+    if notices:
+        try:
+            await send_panel(message.channel, "\n".join(notices[:5]), title="GALAXY  /  AFK", delete_after=15)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+
+bot.add_listener(_afk_listener, "on_message")
+
+
+# ---------------------------------------------------------------------------
+# +modstats  (Perm 1+)
+# ---------------------------------------------------------------------------
+@bot.command(name="modstats")
+@commands.guild_only()
+@require_perm1()
+async def modstats(ctx, user: FlexibleUser):
+    """Sanctions a person has received and sanctions they have issued."""
+    received = db.execute(
+        "SELECT sanction_type, COUNT(*) FROM sanctions WHERE guild_id=? AND user_id=? "
+        "GROUP BY sanction_type ORDER BY COUNT(*) DESC",
+        (ctx.guild.id, user.id),
+    ).fetchall()
+    issued = db.execute(
+        "SELECT sanction_type, COUNT(*) FROM sanctions WHERE guild_id=? AND moderator_id=? "
+        "GROUP BY sanction_type ORDER BY COUNT(*) DESC",
+        (ctx.guild.id, user.id),
+    ).fetchall()
+    last = db.execute(
+        "SELECT sanction_type, created_at FROM sanctions WHERE guild_id=? AND user_id=? "
+        "ORDER BY id DESC LIMIT 1",
+        (ctx.guild.id, user.id),
+    ).fetchone()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=WORD_STRIKE_WINDOW_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    word_strikes = db.execute(
+        "SELECT COUNT(*) FROM blacklisted_word_strikes WHERE guild_id=? AND user_id=? AND created_at >= ?",
+        (ctx.guild.id, user.id, cutoff),
+    ).fetchone()[0]
+
+    def fmt(rows):
+        return "\n".join(f"**{kind}:** `{count}`" for kind, count in rows) or "None"
+
+    embed = discord.Embed(
+        title="GALAXY  /  MOD STATS", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow(),
+        description=f"{getattr(user, 'mention', user)} · `{user.id}`",
+    )
+    embed.add_field(name="Sanctions received", value=fmt(received)[:1024], inline=True)
+    embed.add_field(name="Sanctions issued", value=fmt(issued)[:1024], inline=True)
+    embed.add_field(name=f"Word strikes ({WORD_STRIKE_WINDOW_DAYS}d)", value=f"`{int(word_strikes or 0)}`", inline=True)
+    if last:
+        embed.add_field(name="Latest record", value=f"**{last[0]}** · `{last[1]}`", inline=False)
+    embed.set_footer(text="GALAXY  ·  STAFF TOOLS")
+    await ctx.send(embed=embed)
+
+
+# ---------------------------------------------------------------------------
+# Optional: add this field to your existing +help command so people can find
+# the new commands:
+#
+#   embed.add_field(
+#       name="MORE FUN & COINS",
+#       value=(
+#           f"`{PREFIX}work` (30m)  `{PREFIX}weekly`  `{PREFIX}blackjack <amount|all>`\n"
+#           f"`{PREFIX}8ball <question>`  `{PREFIX}choose a | b | c`  `{PREFIX}afk [reason]`\n"
+#           f"`{PREFIX}modstats @user` (Perm 1+)"
+#       ),
+#       inline=False,
+#   )
+# ---------------------------------------------------------------------------
+
+
+# #############################################################################
+# PART 2: NEW +poll
+# #############################################################################
+
+
+@bot.command(name="poll")
+@commands.cooldown(1, 10, commands.BucketType.user)
+@commands.guild_only()
+async def poll(ctx, *, question_and_options: str = None):
+    """Create a Discord poll with up to 10 options and a timer."""
+    usage = (
+        f"**Usage**\n"
+        f"`{PREFIX}poll \"question\" \"opt 1\" \"opt 2\" \"opt 3\" ...` (up to 10 options)\n"
+        f"`{PREFIX}poll question? | opt 1 | opt 2 | opt 3`\n"
+        f"`{PREFIX}poll 24h \"question\" \"opt 1\" \"opt 2\"` (timer: `1h` `4h` `8h` `24h` `3d` `7d`)\n"
+        f"Add `--multi` to let people pick more than one option.\n"
+        f"Only a question = Yes / No poll."
+    )
+    if not question_and_options or not question_and_options.strip():
+        return await ctx.send(usage)
+
+    raw = question_and_options.strip()
+
+    # Phones often turn " into curly quotes; treat them as normal quotes.
+    for fancy in ("\u201c", "\u201d", "\u201e", "\u201f", "\u00ab", "\u00bb"):
+        raw = raw.replace(fancy, '"')
+
+    # --multi flag (anywhere in the message)
+    multiple = False
+    if re.search(r"(?<!\S)--multi(?!\S)", raw, flags=re.I):
+        multiple = True
+        raw = re.sub(r"(?<!\S)--multi(?!\S)", " ", raw, flags=re.I).strip()
+
+    # Discord native polls only allow these durations (hours).
+    allowed_hours = (1, 4, 8, 24, 72, 168)
+    duration_hours = 24
+    dur_pattern = r"\d+(?:\.\d+)?\s*(?:h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks)"
+    duration_token = None
+    m = re.match(rf"^({dur_pattern})\s+(.+)$", raw, flags=re.I | re.S)
+    if m:
+        duration_token, raw = m.group(1), m.group(2).strip()
+    else:
+        m = re.match(rf"^(.+?)\s+({dur_pattern})$", raw, flags=re.I | re.S)
+        # only treat a trailing time as the timer if options follow a separator/quotes before it
+        if m and ('"' in m.group(1) or "|" in m.group(1) or "\n" in m.group(1)):
+            raw, duration_token = m.group(1).strip(), m.group(2)
+    if duration_token:
+        try:
+            hours = max(1, round(parse_duration_seconds(duration_token) / 3600))
+            duration_hours = min(allowed_hours, key=lambda h: abs(h - hours))
+        except ValueError:
+            duration_hours = 24
+
+    # ---- split into question + options ----
+    question, options = None, []
+    quoted = re.findall(r'"([^"]+)"', raw)
+    if "\n" in raw and not quoted:
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        question, options = lines[0], lines[1:]
+    elif "|" in raw:
+        parts = [p.strip().strip('"') for p in raw.split("|") if p.strip().strip('"')]
+        question, options = parts[0], parts[1:]
+    elif quoted:
+        before = raw[: raw.index('"')].strip()
+        if before:                      # question typed without quotes
+            question, options = before, quoted
+        else:                           # first quoted item is the question
+            question, options = quoted[0], quoted[1:]
+    else:
+        question = raw
+
+    question = (question or "").strip()
+    if not question:
+        return await ctx.send("I need a question for the poll.\n\n" + usage)
+
+    # clean + de-duplicate options while keeping their order
+    cleaned, seen = [], set()
+    for opt in options:
+        opt = opt.strip().strip("'").strip()
+        if opt and opt.casefold() not in seen:
+            seen.add(opt.casefold())
+            cleaned.append(opt)
+    options = cleaned
+    if not options:
+        options = ["Yes", "No"]
+    elif len(options) < 2:
+        return await ctx.send("A poll needs **at least 2 options**.\n\n" + usage)
+
+    # ---- Discord limits ----
+    if len(question) > 300:
+        return await ctx.send("Keep the question under **300** characters.")
+    if len(options) > 10:
+        return await ctx.send(f"Discord polls support at most **10** options (you gave {len(options)}).")
+    too_long = next((o for o in options if len(o) > 55), None)
+    if too_long:
+        return await ctx.send(f"Each option must be **55 characters or fewer**.\nToo long: `{too_long[:60]}…`")
+
+    # ---- native Discord poll ----
+    if hasattr(discord, "Poll"):
+        try:
+            poll_obj = discord.Poll(
+                question=question,
+                duration=timedelta(hours=duration_hours),
+                multiple=multiple,
+            )
+            for opt in options:
+                poll_obj.add_answer(text=opt)
+            try:
+                await ctx.message.delete()
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                pass
+            await ctx.send(poll=poll_obj)
+            return
+        except Exception:
+            logger.exception("Native poll creation failed; falling back to reaction poll")
+
+    # ---- fallback: reaction poll ----
+    number_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+    ends_at = discord.utils.utcnow() + timedelta(hours=duration_hours)
+    lines = [f"**{discord.utils.escape_markdown(question)}**", ""]
+    for i, opt in enumerate(options):
+        lines.append(f"{number_emojis[i]}  {discord.utils.escape_markdown(opt)}")
+    lines.append("")
+    lines.append(f"⏱ Ends {discord.utils.format_dt(ends_at, style='R')}")
+    embed = discord.Embed(
+        title="GALAXY  /  POLL",
+        description="\n".join(lines),
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text=f"Poll by {ctx.author}  ·  react to vote  ·  {duration_hours}h")
+    msg = await ctx.send(embed=embed)
+    for i in range(len(options)):
+        try:
+            await msg.add_reaction(number_emojis[i])
+        except (discord.Forbidden, discord.HTTPException):
+            break
+
+
+# #############################################################################
+# PART 3: CASINO PACK (roulette, crash, mines, hilo, wheel, casino)
+# #############################################################################
+from decimal import Decimal
+
+MEMBER_ALLOWED_COMMANDS.update({
+    "roulette", "rl", "crash", "mines", "hilo", "wheel", "casino",
+})
+
+casino_busy = set()  # (guild_id, user_id) with an interactive game running
+
+
+def _payout(bet, mult):
+    """Exact bet * multiplier, clamped to the database limit."""
+    return clamp_coins(int(Decimal(int(bet)) * Decimal(str(mult))))
+
+
+async def _take_bet(ctx, amount):
+    """Parse the bet and take it from the wallet. Returns the bet, or None if an error was sent."""
+    try:
+        bet = parse_coin_amount(amount, current_balance=get_coin_balance(ctx.guild.id, ctx.author.id))
+    except ValueError:
+        await ctx.send(f"Enter a valid bet (example: `{PREFIX}{ctx.command.name} 500`, `2k`, or `all`).")
+        return None
+    if bet < 1:
+        await ctx.send("Minimum bet is **1 Galaxy Coin**.")
+        return None
+    if bet > MAX_SQLITE_INT // 100:
+        await ctx.send("That bet is too large for this game.")
+        return None
+    ok, balance = spend_coins(ctx.guild.id, ctx.author.id, bet)
+    if not ok:
+        await ctx.send(f"You only have **{balance:,} Galaxy Coins**.")
+        return None
+    return bet
+
+
+def _game_embed(text, title, color=None):
+    return build_galaxy_embed(text, title=f"GALAXY  /  {title}", color=color or GALAXY_ACCENT, footer="GALAXY  ·  CASINO")
+
+
+# ---------------------------------------------------------------------------
+# +roulette <amount> <bet>
+# ---------------------------------------------------------------------------
+ROULETTE_RED = {1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36}
+
+
+def _roulette_parse(choice):
+    """Return (label, multiplier, test_function) or None for an unknown bet."""
+    c = (choice or "").strip().lower().replace(" ", "")
+    if c in ("red", "r"):
+        return "Red", 2, lambda n: n in ROULETTE_RED
+    if c in ("black", "b"):
+        return "Black", 2, lambda n: n != 0 and n not in ROULETTE_RED
+    if c in ("odd",):
+        return "Odd", 2, lambda n: n != 0 and n % 2 == 1
+    if c in ("even",):
+        return "Even", 2, lambda n: n != 0 and n % 2 == 0
+    if c in ("low", "1-18"):
+        return "Low (1-18)", 2, lambda n: 1 <= n <= 18
+    if c in ("high", "19-36"):
+        return "High (19-36)", 2, lambda n: 19 <= n <= 36
+    if c in ("1st", "first", "dozen1", "1-12"):
+        return "1st dozen (1-12)", 3, lambda n: 1 <= n <= 12
+    if c in ("2nd", "second", "dozen2", "13-24"):
+        return "2nd dozen (13-24)", 3, lambda n: 13 <= n <= 24
+    if c in ("3rd", "third", "dozen3", "25-36"):
+        return "3rd dozen (25-36)", 3, lambda n: 25 <= n <= 36
+    if c in ("green", "zero"):
+        return "Green 0", 36, lambda n: n == 0
+    if c.isdigit() and 0 <= int(c) <= 36:
+        number = int(c)
+        return f"Number {number}", 36, lambda n, number=number: n == number
+    return None
+
+
+@bot.command(name="roulette", aliases=["rl"])
+@commands.guild_only()
+@commands.cooldown(1, 4, commands.BucketType.user)
+async def galaxy_roulette(ctx, amount: str, *, choice: str = None):
+    """+roulette 500 red · +roulette 100 17 · +roulette all odd"""
+    parsed = _roulette_parse(choice) if choice else None
+    if parsed is None:
+        return await ctx.send(embed=_game_embed(
+            f"**Usage:** `{PREFIX}roulette <amount|all> <bet>`\n\n"
+            "**2x:** `red` `black` `odd` `even` `low` (1-18) `high` (19-36)\n"
+            "**3x:** `1st` `2nd` `3rd` (dozens)\n"
+            "**36x:** a number `0`-`36` or `green`\n\n"
+            f"Example: `{PREFIX}roulette 500 red`", "ROULETTE", GALAXY_COLOR))
+    label, mult, test = parsed
+    bet = await _take_bet(ctx, amount)
+    if bet is None:
+        return
+
+    spin = random.randint(0, 36)
+    color = "green" if spin == 0 else ("red" if spin in ROULETTE_RED else "black")
+    icon = {"green": "🟢", "red": "🔴", "black": "⚫"}[color]
+    head = f"🎡 {ctx.author.mention} bet **{bet:,}** on **{label}**"
+    msg = await ctx.send(embed=_game_embed(f"{head}\n\nThe wheel is spinning... 🌀", "ROULETTE"))
+    await asyncio.sleep(1.6)
+
+    won = test(spin)
+    if won:
+        payout = _payout(bet, mult)
+        change_coins(ctx.guild.id, ctx.author.id, payout)
+        text = f"{head}\n\nThe ball landed on {icon} **{spin} {color}**\n\n**You win!** (**{mult}x**) **+{payout - bet:,}** Galaxy Coins"
+        embed_color = SUCCESS_COLOR
+    else:
+        text = f"{head}\n\nThe ball landed on {icon} **{spin} {color}**\n\n**You lost** **-{bet:,}** Galaxy Coins"
+        embed_color = ERROR_COLOR
+    text += f"\nBalance: **{get_coin_balance(ctx.guild.id, ctx.author.id):,}**"
+    embed = _game_embed(text, "ROULETTE", embed_color)
+    try:
+        await msg.edit(embed=embed)
+    except (discord.NotFound, discord.HTTPException):
+        await ctx.send(embed=embed)
+
+
+# ---------------------------------------------------------------------------
+# +crash <amount>
+# The multiplier climbs until it crashes. Press Cash Out before it does.
+# ---------------------------------------------------------------------------
+class CrashView(discord.ui.View):
+    def __init__(self, player, guild_id, bet):
+        super().__init__(timeout=180)
+        self.player = player
+        self.guild_id = guild_id
+        self.bet = bet
+        # ~3% house edge: P(crash point >= x) = 0.97 / x, capped at 50x so rounds stay short.
+        self.crash_at = min(50.0, max(1.0, 0.97 / (1.0 - random.random())))
+        self.mult = 1.0
+        self.done = False
+        self.message = None
+
+    def build(self, result=None, color=None):
+        text = (
+            f"🚀 {self.player.mention} bet **{self.bet:,}**\n\n"
+            f"# {self.mult:.2f}x\n"
+            f"Cash out now for **{_payout(self.bet, self.mult):,}** Galaxy Coins"
+        )
+        if result:
+            text += f"\n\n{result}"
+        return _game_embed(text, "CRASH", color)
+
+    def _finish(self):
+        self.done = True
+        self.stop()
+        casino_busy.discard((self.guild_id, self.player.id))
+
+    async def run(self):
+        tick = 0
+        while not self.done:
+            await asyncio.sleep(1.2)
+            if self.done:
+                return
+            tick += 1
+            nxt = round(1.14 ** tick, 2)
+            if nxt >= self.crash_at:
+                self._finish()
+                embed = _game_embed(
+                    f"🚀 {self.player.mention} bet **{self.bet:,}**\n\n"
+                    f"# 💥 {self.crash_at:.2f}x\n"
+                    f"**Crashed!** You lost **-{self.bet:,}** Galaxy Coins.\n"
+                    f"Balance: **{get_coin_balance(self.guild_id, self.player.id):,}**",
+                    "CRASH", ERROR_COLOR)
+                try:
+                    await self.message.edit(embed=embed, view=None)
+                except (discord.NotFound, discord.HTTPException):
+                    pass
+                return
+            self.mult = nxt
+            try:
+                await self.message.edit(embed=self.build())
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.player.id:
+            await interaction.response.send_message("This isn't your game.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Cash Out", emoji="💰", style=discord.ButtonStyle.success)
+    async def cash_out(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            return await interaction.response.send_message("Too late, it already crashed.", ephemeral=True)
+        self._finish()
+        payout = _payout(self.bet, self.mult)
+        change_coins(self.guild_id, self.player.id, payout)
+        net = payout - self.bet
+        sign = f"**+{net:,}**" if net >= 0 else f"**{net:,}**"
+        await interaction.response.edit_message(
+            embed=self.build(
+                f"**Cashed out at {self.mult:.2f}x!** {sign} Galaxy Coins\n"
+                f"(It would have crashed at {self.crash_at:.2f}x.)\n"
+                f"Balance: **{get_coin_balance(self.guild_id, self.player.id):,}**",
+                SUCCESS_COLOR),
+            view=None)
+
+
+@bot.command(name="crash")
+@commands.guild_only()
+@commands.cooldown(1, 4, commands.BucketType.user)
+async def galaxy_crash(ctx, amount: str):
+    """The multiplier climbs. Cash out before it crashes."""
+    key = (ctx.guild.id, ctx.author.id)
+    if key in casino_busy:
+        return await ctx.send("You already have a casino game in progress.")
+    bet = await _take_bet(ctx, amount)
+    if bet is None:
+        return
+    casino_busy.add(key)
+    view = CrashView(ctx.author, ctx.guild.id, bet)
+    try:
+        view.message = await ctx.send(embed=view.build(), view=view)
+    except Exception:
+        casino_busy.discard(key)
+        change_coins(ctx.guild.id, ctx.author.id, bet)
+        raise
+    asyncio.create_task(view.run())
+
+
+# ---------------------------------------------------------------------------
+# +mines <amount> [mines]
+# 4x4 grid. Find gems, avoid mines, cash out any time.
+# ---------------------------------------------------------------------------
+class MinesView(discord.ui.View):
+    TILES = 16
+
+    def __init__(self, player, guild_id, bet, mines):
+        super().__init__(timeout=120)
+        self.player = player
+        self.guild_id = guild_id
+        self.bet = bet
+        self.mines = mines
+        self.mine_set = set(random.sample(range(self.TILES), mines))
+        self.revealed = set()
+        self.done = False
+        self.message = None
+        self._build()
+
+    def multiplier(self, picks):
+        mult = 0.97
+        for i in range(picks):
+            mult *= (self.TILES - i) / (self.TILES - self.mines - i)
+        return mult
+
+    def _build(self, reveal_all=False, lost_index=None):
+        self.clear_items()
+        for i in range(self.TILES):
+            if reveal_all:
+                if i in self.mine_set:
+                    button = discord.ui.Button(
+                        emoji="💣", disabled=True, row=i // 4,
+                        style=discord.ButtonStyle.danger if i == lost_index else discord.ButtonStyle.secondary)
+                else:
+                    button = discord.ui.Button(
+                        emoji="💎", disabled=True, row=i // 4,
+                        style=discord.ButtonStyle.success if i in self.revealed else discord.ButtonStyle.secondary)
+            elif i in self.revealed:
+                button = discord.ui.Button(emoji="💎", disabled=True, row=i // 4, style=discord.ButtonStyle.success)
+            else:
+                button = discord.ui.Button(emoji="❔", row=i // 4, style=discord.ButtonStyle.secondary)
+                button.callback = self._make_pick(i)
+            self.add_item(button)
+        cash = discord.ui.Button(
+            label=f"Cash Out ({_payout(self.bet, self.multiplier(len(self.revealed))):,})" if self.revealed else "Cash Out",
+            emoji="💰", style=discord.ButtonStyle.primary, row=4,
+            disabled=reveal_all or not self.revealed)
+        cash.callback = self._cash_out
+        self.add_item(cash)
+
+    def build(self, result=None, color=None):
+        picks = len(self.revealed)
+        text = (
+            f"💣 {self.player.mention} bet **{self.bet:,}** · **{self.mines}** mines\n\n"
+            f"Gems found: **{picks}** · Multiplier: **{self.multiplier(picks):.2f}x**"
+        )
+        if not self.done and picks < self.TILES - self.mines:
+            text += f"\nNext gem: **{self.multiplier(picks + 1):.2f}x**"
+        if result:
+            text += f"\n\n{result}"
+        return _game_embed(text, "MINES", color)
+
+    def _end(self):
+        self.done = True
+        self.stop()
+        casino_busy.discard((self.guild_id, self.player.id))
+
+    async def _edit(self, interaction, embed):
+        if interaction is not None:
+            await interaction.response.edit_message(embed=embed, view=self)
+        elif self.message is not None:
+            try:
+                await self.message.edit(embed=embed, view=self)
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+    async def _win(self, interaction):
+        self._end()
+        picks = len(self.revealed)
+        payout = _payout(self.bet, self.multiplier(picks))
+        change_coins(self.guild_id, self.player.id, payout)
+        self._build(reveal_all=True)
+        await self._edit(interaction, self.build(
+            f"**Cashed out!** **+{payout - self.bet:,}** Galaxy Coins\n"
+            f"Balance: **{get_coin_balance(self.guild_id, self.player.id):,}**", SUCCESS_COLOR))
+
+    async def _lose(self, interaction, index):
+        self._end()
+        self._build(reveal_all=True, lost_index=index)
+        await self._edit(interaction, self.build(
+            f"💥 **Boom!** You hit a mine and lost **-{self.bet:,}** Galaxy Coins.\n"
+            f"Balance: **{get_coin_balance(self.guild_id, self.player.id):,}**", ERROR_COLOR))
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.player.id:
+            await interaction.response.send_message("This isn't your game.", ephemeral=True)
+            return False
+        return True
+
+    def _make_pick(self, index):
+        async def pick(interaction: discord.Interaction):
+            if self.done:
+                return await interaction.response.send_message("This game is over.", ephemeral=True)
+            if index in self.mine_set:
+                return await self._lose(interaction, index)
+            self.revealed.add(index)
+            if len(self.revealed) >= self.TILES - self.mines:
+                return await self._win(interaction)  # cleared the whole board
+            self._build()
+            await interaction.response.edit_message(embed=self.build(), view=self)
+        return pick
+
+    async def _cash_out(self, interaction: discord.Interaction):
+        if self.done:
+            return await interaction.response.send_message("This game is over.", ephemeral=True)
+        if not self.revealed:
+            return await interaction.response.send_message("Find at least one gem first.", ephemeral=True)
+        await self._win(interaction)
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        if self.revealed:
+            await self._win(None)  # auto cash out
+        else:
+            self._end()
+            change_coins(self.guild_id, self.player.id, self.bet)  # nothing played: refund
+            self._build(reveal_all=True)
+            await self._edit(None, self.build("⌛ Timed out before the first pick. Your bet was refunded.", WARN_COLOR))
+
+
+@bot.command(name="mines")
+@commands.guild_only()
+@commands.cooldown(1, 4, commands.BucketType.user)
+async def galaxy_mines(ctx, amount: str, mines: int = 3):
+    """4x4 minefield. +mines 500 [1-10 mines]"""
+    if not 1 <= mines <= 10:
+        return await ctx.send("Pick between **1 and 10** mines. More mines = bigger multipliers.")
+    key = (ctx.guild.id, ctx.author.id)
+    if key in casino_busy:
+        return await ctx.send("You already have a casino game in progress.")
+    bet = await _take_bet(ctx, amount)
+    if bet is None:
+        return
+    casino_busy.add(key)
+    view = MinesView(ctx.author, ctx.guild.id, bet, mines)
+    try:
+        view.message = await ctx.send(embed=view.build(), view=view)
+    except Exception:
+        casino_busy.discard(key)
+        change_coins(ctx.guild.id, ctx.author.id, bet)
+        raise
+
+
+# ---------------------------------------------------------------------------
+# +hilo <amount>
+# Guess if the next card is higher or lower. Build a streak, cash out any time.
+# Ties lose. Ace is high.
+# ---------------------------------------------------------------------------
+class HiLoView(discord.ui.View):
+    def __init__(self, player, guild_id, bet):
+        super().__init__(timeout=120)
+        self.player = player
+        self.guild_id = guild_id
+        self.bet = bet
+        self.card = (random.randint(2, 14), random.randrange(4))
+        self.mult = 1.0
+        self.streak = 0
+        self.done = False
+        self.message = None
+        self._sync()
+
+    def _probs(self):
+        rank = self.card[0]
+        return (14 - rank) / 13, (rank - 2) / 13   # higher, lower
+
+    def _sync(self):
+        p_high, p_low = self._probs()
+        for child in self.children:
+            if child.custom_id == "hilo_higher":
+                child.disabled = self.done or p_high == 0
+            elif child.custom_id == "hilo_lower":
+                child.disabled = self.done or p_low == 0
+            elif child.custom_id == "hilo_cash":
+                child.disabled = self.done or self.streak == 0
+
+    def build(self, result=None, color=None):
+        p_high, p_low = self._probs()
+        text = (
+            f"🃏 {self.player.mention} bet **{self.bet:,}**\n\n"
+            f"Current card: {_card_text(self.card)}\n"
+            f"Streak: **{self.streak}** · Multiplier: **{self.mult:.2f}x** "
+            f"(**{_payout(self.bet, self.mult):,}**)"
+        )
+        if not self.done:
+            text += f"\n\nHigher: **{p_high * 100:.0f}%** · Lower: **{p_low * 100:.0f}%** (ties lose)"
+        if result:
+            text += f"\n\n{result}"
+        return _game_embed(text, "HI-LO", color)
+
+    def _end(self):
+        self.done = True
+        self.stop()
+        casino_busy.discard((self.guild_id, self.player.id))
+
+    async def _cash(self, interaction):
+        self._end()
+        payout = _payout(self.bet, self.mult)
+        change_coins(self.guild_id, self.player.id, payout)
+        self._sync()
+        embed = self.build(
+            f"**Cashed out!** **+{payout - self.bet:,}** Galaxy Coins\n"
+            f"Balance: **{get_coin_balance(self.guild_id, self.player.id):,}**", SUCCESS_COLOR)
+        if interaction is not None:
+            await interaction.response.edit_message(embed=embed, view=None)
+        elif self.message is not None:
+            try:
+                await self.message.edit(embed=embed, view=None)
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+    async def _guess(self, interaction, higher):
+        if self.done:
+            return await interaction.response.send_message("This game is over.", ephemeral=True)
+        p_high, p_low = self._probs()
+        chance = p_high if higher else p_low
+        old = self.card
+        self.card = (random.randint(2, 14), random.randrange(4))
+        won = self.card[0] > old[0] if higher else self.card[0] < old[0]
+        if not won:
+            self._end()
+            self._sync()
+            return await interaction.response.edit_message(embed=self.build(
+                f"❌ The next card was {_card_text(self.card)}. You lost **-{self.bet:,}** Galaxy Coins.\n"
+                f"Balance: **{get_coin_balance(self.guild_id, self.player.id):,}**", ERROR_COLOR), view=None)
+        self.streak += 1
+        self.mult *= 0.97 / chance
+        if self.mult >= 200:
+            return await self._cash(interaction)  # safety cap
+        self._sync()
+        await interaction.response.edit_message(embed=self.build("✅ Correct! Keep going or cash out."), view=self)
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.player.id:
+            await interaction.response.send_message("This isn't your game.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Higher", emoji="⬆️", style=discord.ButtonStyle.primary, custom_id="hilo_higher")
+    async def higher(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._guess(interaction, True)
+
+    @discord.ui.button(label="Lower", emoji="⬇️", style=discord.ButtonStyle.primary, custom_id="hilo_lower")
+    async def lower(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._guess(interaction, False)
+
+    @discord.ui.button(label="Cash Out", emoji="💰", style=discord.ButtonStyle.success, custom_id="hilo_cash")
+    async def cash(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            return await interaction.response.send_message("This game is over.", ephemeral=True)
+        await self._cash(interaction)
+
+    async def on_timeout(self):
+        if self.done:
+            return
+        if self.streak:
+            await self._cash(None)
+        else:
+            self._end()
+            change_coins(self.guild_id, self.player.id, self.bet)  # nothing played: refund
+            if self.message is not None:
+                try:
+                    await self.message.edit(embed=self.build("⌛ Timed out. Your bet was refunded.", WARN_COLOR), view=None)
+                except (discord.NotFound, discord.HTTPException):
+                    pass
+
+
+@bot.command(name="hilo", aliases=["highlow"])
+@commands.guild_only()
+@commands.cooldown(1, 4, commands.BucketType.user)
+async def galaxy_hilo(ctx, amount: str):
+    """Higher or lower card streak game."""
+    key = (ctx.guild.id, ctx.author.id)
+    if key in casino_busy:
+        return await ctx.send("You already have a casino game in progress.")
+    bet = await _take_bet(ctx, amount)
+    if bet is None:
+        return
+    casino_busy.add(key)
+    view = HiLoView(ctx.author, ctx.guild.id, bet)
+    try:
+        view.message = await ctx.send(embed=view.build(), view=view)
+    except Exception:
+        casino_busy.discard(key)
+        change_coins(ctx.guild.id, ctx.author.id, bet)
+        raise
+
+
+# ---------------------------------------------------------------------------
+# +wheel <amount>
+# Spin the wheel of fortune. About 97% return over time.
+# ---------------------------------------------------------------------------
+WHEEL_SEGMENTS = (
+    # (multiplier, weight, emoji)
+    (0.0, 32, "💀"), (0.5, 22, "🟠"), (1.0, 18, "🟡"), (1.5, 12, "🟢"),
+    (2.0, 9, "🔵"), (3.0, 4, "🟣"), (5.0, 2, "⭐"), (10.0, 1, "💎"),
+)
+
+
+@bot.command(name="wheel", aliases=["fortune", "spin"])
+@commands.guild_only()
+@commands.cooldown(1, 4, commands.BucketType.user)
+async def galaxy_wheel(ctx, amount: str):
+    """Spin the wheel: 0x up to 10x."""
+    bet = await _take_bet(ctx, amount)
+    if bet is None:
+        return
+    mult, _, icon = random.choices(
+        WHEEL_SEGMENTS, weights=[w for _, w, _ in WHEEL_SEGMENTS], k=1)[0]
+    ring = "  ".join(e for _, _, e in WHEEL_SEGMENTS)
+    head = f"🎡 {ctx.author.mention} spun the wheel for **{bet:,}**\n\n{ring}"
+    msg = await ctx.send(embed=_game_embed(f"{head}\n\nSpinning... 🌀", "WHEEL"))
+    await asyncio.sleep(1.5)
+
+    payout = _payout(bet, mult)
+    if payout:
+        change_coins(ctx.guild.id, ctx.author.id, payout)
+    net = payout - bet
+    if mult == 0:
+        text, color = f"{head}\n\nLanded on {icon} **0x**\n**Bust!** You lost **-{bet:,}** Galaxy Coins.", ERROR_COLOR
+    elif net > 0:
+        text, color = f"{head}\n\nLanded on {icon} **{mult:g}x**\n**You win** **+{net:,}** Galaxy Coins!", SUCCESS_COLOR
+    elif net == 0:
+        text, color = f"{head}\n\nLanded on {icon} **{mult:g}x**\n**Break even.** Your bet was returned.", WARN_COLOR
+    else:
+        text, color = f"{head}\n\nLanded on {icon} **{mult:g}x**\nYou got back part of your bet (**{net:,}**).", WARN_COLOR
+    text += f"\nBalance: **{get_coin_balance(ctx.guild.id, ctx.author.id):,}**"
+    embed = _game_embed(text, "WHEEL", color)
+    try:
+        await msg.edit(embed=embed)
+    except (discord.NotFound, discord.HTTPException):
+        await ctx.send(embed=embed)
+
+
+# ---------------------------------------------------------------------------
+# +casino  (game list)
+# ---------------------------------------------------------------------------
+@bot.command(name="casino")
+async def casino_menu(ctx):
+    await ctx.send(embed=_game_embed(
+        f"`{PREFIX}cf <amount> [heads/tails]`  Coin flip, 2x\n"
+        f"`{PREFIX}slots <amount>`  Slots, up to 12x\n"
+        f"`{PREFIX}dice <amount>`  Dice, up to 3x\n"
+        f"`{PREFIX}blackjack <amount>`  Beat the dealer, Hit / Stand\n"
+        f"`{PREFIX}roulette <amount> <bet>`  red/black/odd/even/dozens 2x-3x, numbers 36x\n"
+        f"`{PREFIX}crash <amount>`  Cash out before the multiplier crashes\n"
+        f"`{PREFIX}mines <amount> [mines]`  4x4 minefield, cash out any time\n"
+        f"`{PREFIX}hilo <amount>`  Higher or lower card streak\n"
+        f"`{PREFIX}wheel <amount>`  Wheel of fortune, up to 10x\n"
+        f"`{PREFIX}poker @user <amount>`  5-card draw vs other players\n\n"
+        f"You can bet everything with `all`, or use `2k` / `1.5m`. Games with buttons only respond to the player who started them.",
+        "CASINO", GALAXY_COLOR))
 
 
 if not TOKEN:
