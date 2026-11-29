@@ -9233,7 +9233,8 @@ async def staffupdate_cmd(ctx, message_ref: str = None):
 # PART 7: NATURAL-LANGUAGE "give role"
 # Paste this block ABOVE the line:   if not TOKEN:
 #
-# Staff (Perm 5+, same as +addrole) can just type in chat, no prefix:
+# Staff (Perm 6 only — Main Founder / Founder / Co-Owner, plus specials/owner).
+# +addrole stays Perm 5+. Natural chat phrases only:
 #   give @user Trial Moderator          give role @user Event Host
 #   give Trial Moderator to @user       give @Event Host @user   (role ping + user ping)
 #   give Geek Trial Moderator           (person by name, role by exact name)
@@ -9380,11 +9381,12 @@ async def _natural_give_listener(message):
     author = message.guild.get_member(message.author.id)
     if author is None:
         return
-    # Same access as +addrole: Perm 5+, special users, or the server owner.
+    # Perm 6 only (Founder/Co-Owner ladder), special users, or the server owner.
+    # +addrole / +delrole remain Perm 5+.
     if not (
         author.id in SPECIAL_USERS
         or author.id == message.guild.owner_id
-        or has_staff_rank(author, 5)
+        or has_staff_rank(author, 6)
     ):
         return
 
@@ -9405,7 +9407,8 @@ bot.add_listener(_natural_give_listener, "on_message")
 # Paste this block BELOW Part 7 (natural_role_give.py) and above:  if not TOKEN:
 # It reuses helpers from Part 7, so Part 7 must be in the file too.
 #
-# Staff (Perm 5+, same as +delrole) can type in chat, no prefix:
+# Staff (Perm 6 only — Main Founder / Founder / Co-Owner, plus specials/owner).
+# +delrole stays Perm 5+. Natural chat phrases only:
 #   take @user Trial Moderator          take role @user Event Host
 #   take Event Host from @user          remove Event Host from Geek
 #   take @Event Host @user              (role ping + user ping)
@@ -9506,7 +9509,7 @@ async def _natural_take_listener(message):
     if not (
         author.id in SPECIAL_USERS
         or author.id == message.guild.owner_id
-        or has_staff_rank(author, 5)
+        or has_staff_rank(author, 6)
     ):
         return
 
