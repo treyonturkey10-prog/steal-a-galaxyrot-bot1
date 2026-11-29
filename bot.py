@@ -1822,10 +1822,7 @@ async def on_ready():
         bot.galaxy_leaderboard_task = asyncio.create_task(galaxy_leaderboard_scheduler())
     if not getattr(bot, "auto_code_task", None) or bot.auto_code_task.done():
         bot.auto_code_task = asyncio.create_task(auto_code_scheduler())
-    # Post (or refresh) the partnership requirements panel. Runs once per start.
-    if not getattr(bot, "_panels_synced", False):
-        bot._panels_synced = True
-        asyncio.create_task(sync_partnership_panel())
+    # Partnership requirements panel is intentionally not auto-posted on startup.
 
 
 @bot.event
