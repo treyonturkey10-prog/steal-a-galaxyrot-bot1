@@ -7245,7 +7245,8 @@ async def help(ctx):
                 f"1st/2nd/3rd strike roles are automatic and expire after {STAFF_STRIKE_EXPIRE_DAYS} days.\n"
                 f"`{P}addcoins`  `{P}removecoins` / `{P}takecoins`  `{P}setcoins` (Assistant Staff Manager+)\n"
                 f"`{P}resetcoins @user` / `{P}resetcoins all confirm` (Co-Owner+)  `{P}endriddle`\n"
-                f"`{P}code [amount]` (Trial Director+) — drops a code; first to type it wins coins."
+                f"`{P}code [amount]` (Trial Director+) — drops a code; first to type it wins coins. Slash: `/customcode`\n"
+                f"`{P}staffupdate` / `{P}promote` (Co-Owner+) — reply to a promotions/demotions post to apply it."
             ),
             inline=False,
         )
