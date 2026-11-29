@@ -8665,7 +8665,7 @@ bot.add_listener(_auto_delete_invocation, "on_command")
 # #############################################################################
 PARTNERSHIP_PANEL_CHANNEL_ID = 1574966383383683134
 PARTNERSHIP_PANEL_KEY = "partnership_requirements"
-PARTNERSHIP_PANEL_TITLE = "__# Partnership Requirements__"
+PARTNERSHIP_PANEL_TITLE = "__ # Partnership Requirements__"
 # (emoji, member range, what WE ping, what YOU ping) — edit these, then restart.
 PARTNERSHIP_TIERS = (
     ("🌌", "0-50", "nothing", "@everyone"),
