@@ -7204,7 +7204,8 @@ async def help(ctx):
             f"`{PREFIX}blackjack` `{PREFIX}roulette` `{PREFIX}crash` `{PREFIX}mines` `{PREFIX}hilo` `{PREFIX}wheel`\n"
             f"`{PREFIX}work` (30m)  `{PREFIX}weekly`  `{PREFIX}8ball`  `{PREFIX}choose a | b | c`  `{PREFIX}afk [reason]`\n"
             f"`{PREFIX}modstats @user` (Perm 1+)\n"
-            f"`{PREFIX}poll \"question\" \"opt1\" \"opt2\" ...` (up to 10 options, `--multi` for multiple choice)"
+            f"`{PREFIX}poll \"question\" \"opt1\" \"opt2\" ...` (up to 10 options, `--multi` for multiple choice)\n"
+            f"`{PREFIX}endpoll` ends a poll early (reply to it, or give its message ID)"
         ),
         inline=False,
     )
@@ -7892,7 +7893,11 @@ async def poll(ctx, *, question_and_options: str = None):
                 await ctx.message.delete()
             except (discord.Forbidden, discord.NotFound, discord.HTTPException):
                 pass
-            await ctx.send(poll=poll_obj)
+            sent_poll = await ctx.send(poll=poll_obj)
+            if sent_poll is not None:
+                poll_owners[sent_poll.id] = ctx.author.id
+                if len(poll_owners) > 300:
+                    poll_owners.pop(next(iter(poll_owners)), None)
             return
         except Exception:
             logger.exception("Native poll creation failed; falling back to reaction poll")
@@ -7913,6 +7918,7 @@ async def poll(ctx, *, question_and_options: str = None):
     )
     embed.set_footer(text=f"Poll by {ctx.author}  ·  react to vote  ·  {duration_hours}h")
     msg = await ctx.send(embed=embed)
+    poll_owners[msg.id] = ctx.author.id
     for i in range(len(options)):
         try:
             await msg.add_reaction(number_emojis[i])
@@ -8504,6 +8510,144 @@ async def casino_menu(ctx):
         f"`{PREFIX}poker @user <amount>`  5-card draw vs other players\n\n"
         f"You can bet everything with `all`, or use `2k` / `1.5m`. Games with buttons only respond to the player who started them.",
         "CASINO", GALAXY_COLOR))
+
+
+# #############################################################################
+# PART 4: +endpoll and auto-deleting command messages
+# #############################################################################
+MEMBER_ALLOWED_COMMANDS.update({"endpoll", "closepoll", "stoppoll"})
+
+poll_owners = {}  # poll message id -> user id of the person who created it (for +endpoll)
+POLL_NUMBER_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+
+
+def _is_reaction_poll(m):
+    """True for the fallback reaction poll that +poll posts on older discord.py versions."""
+    if not m.embeds:
+        return False
+    emb = m.embeds[0]
+    return emb.title == "GALAXY  /  POLL" and "react to vote" in ((emb.footer.text if emb.footer else "") or "")
+
+
+def _poll_is_open(m):
+    poll = getattr(m, "poll", None)
+    if poll is not None:
+        finalised = getattr(poll, "is_finalised", None)
+        if callable(finalised):
+            try:
+                return not finalised()
+            except Exception:
+                pass
+        expires = getattr(poll, "expires_at", None)
+        return expires is None or expires > discord.utils.utcnow()
+    return _is_reaction_poll(m)
+
+
+async def _find_poll_message(ctx, identifier):
+    target_id = None
+    if ctx.message.reference and ctx.message.reference.message_id:
+        target_id = ctx.message.reference.message_id
+    elif identifier:
+        found = re.search(r"\d{15,22}", identifier)
+        if found:
+            target_id = int(found.group(0))
+    if target_id:
+        try:
+            return await ctx.channel.fetch_message(target_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+    # no reply / ID: use the newest poll that is still open in this channel
+    async for m in ctx.channel.history(limit=100):
+        if bot.user and m.author.id == bot.user.id and (getattr(m, "poll", None) is not None or _is_reaction_poll(m)):
+            if _poll_is_open(m):
+                return m
+    return None
+
+
+@bot.command(name="endpoll", aliases=["closepoll", "stoppoll"])
+@commands.guild_only()
+async def endpoll(ctx, message_id: str = None):
+    """End a poll early. Reply to the poll with +endpoll, or use +endpoll <message id>.
+    With neither, it ends the newest open poll in this channel.
+    Only the person who made the poll (or staff) can end it."""
+    msg = await _find_poll_message(ctx, message_id)
+    is_native = msg is not None and getattr(msg, "poll", None) is not None
+    if msg is None or not bot.user or msg.author.id != bot.user.id or not (is_native or _is_reaction_poll(msg)):
+        return await ctx.send(
+            f"I couldn't find an open poll. Reply to the poll with `{PREFIX}endpoll`, "
+            f"or use `{PREFIX}endpoll <message id>`.")
+    if not _poll_is_open(msg):
+        return await ctx.send("That poll has already ended.")
+    if not (has_perm1(ctx.author) or poll_owners.get(msg.id) == ctx.author.id):
+        return await ctx.send("Only the person who made the poll, or staff, can end it.")
+
+    if is_native:
+        try:
+            await msg.poll.end()
+        except discord.Forbidden:
+            return await ctx.send("Discord wouldn't let me end that poll.")
+        except (discord.HTTPException, discord.ClientException):
+            logger.exception("Could not end poll %s", msg.id)
+            return await ctx.send("Discord couldn't end that poll. Try again in a moment.")
+        await ctx.send(embed=build_galaxy_embed(
+            f"{ctx.author.mention} ended the poll early. [Jump to poll]({msg.jump_url})",
+            title="GALAXY  /  POLL ENDED", color=WARN_COLOR, footer="GALAXY  ·  POLLS"))
+        return
+
+    # fallback reaction poll: tally the reactions and close it
+    emb = msg.embeds[0]
+    lines = (emb.description or "").splitlines()
+    question = lines[0] if lines else "Poll"
+    options = []
+    for line in lines[1:]:
+        for emoji in POLL_NUMBER_EMOJIS:
+            if line.startswith(emoji):
+                options.append((emoji, line[len(emoji):].strip()))
+                break
+    counts = {str(r.emoji): max(0, r.count - (1 if r.me else 0)) for r in msg.reactions}
+    tally = [(text, counts.get(emoji, 0), emoji) for emoji, text in options]
+    total = sum(c for _, c, _ in tally)
+    top = max((c for _, c, _ in tally), default=0)
+    result_lines = [question, ""]
+    for text, count, emoji in tally:
+        share = (count / total * 100) if total else 0
+        crown = " 🏆" if total and count == top else ""
+        result_lines.append(f"{emoji}  {text} — **{count}** vote{'s' if count != 1 else ''} ({share:.0f}%){crown}")
+    result_lines += ["", f"Total votes: **{total}**"]
+    closed = discord.Embed(
+        title="GALAXY  /  POLL ENDED", description="\n".join(result_lines),
+        color=WARN_COLOR, timestamp=discord.utils.utcnow())
+    closed.set_footer(text=f"Poll ended early by {ctx.author}")
+    try:
+        await msg.edit(embed=closed)
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        return await ctx.send("I couldn't edit that poll to close it.")
+    await ctx.send(embed=build_galaxy_embed(
+        f"{ctx.author.mention} ended the poll early. [Jump to poll]({msg.jump_url})",
+        title="GALAXY  /  POLL ENDED", color=WARN_COLOR, footer="GALAXY  ·  POLLS"))
+
+
+# Commands whose message gets deleted as soon as they are used (aliases count too:
+# cf / gamble -> coinflip, with -> withdraw, trade / givecoins -> tradecoins, etc.).
+# Add or remove command names here to change it.
+AUTO_DELETE_COMMANDS = {
+    "code", "riddle", "coinflip", "rob", "deposit", "withdraw",
+    "resetcoins", "tradecoins", "endriddle", "leaderboard", "endpoll",
+}
+
+
+async def _auto_delete_invocation(ctx):
+    if ctx.guild is None or ctx.command is None:
+        return
+    if ctx.command.name not in AUTO_DELETE_COMMANDS:
+        return
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass  # no Manage Messages permission, or it's already gone
+
+
+bot.add_listener(_auto_delete_invocation, "on_command")
 
 
 if not TOKEN:
