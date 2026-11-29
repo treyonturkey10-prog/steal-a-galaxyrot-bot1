@@ -8794,10 +8794,15 @@ PROMOTION_LADDER = tuple(ROLE_IDS[k] for k in (
     "assistant_head_manager", "head_manager", "trial_director", "head_director",
 ))
 STAFF_UPDATE_ROLE_IDS = set(RESET_COINS_ROLE_IDS)   # Co-Owner and above only
-STAFF_REMOVE_KEYWORDS = (
-    "off staff", "off the staff", "removed", "remove", "fired", "terminated",
-    "resign", "left staff", "no longer staff", "none",
+# Strong phrases mean "take everything" (all ladder roles + Staff Team).
+STAFF_STRONG_REMOVE_KEYWORDS = (
+    "off staff", "off the staff", "fired", "terminated", "resign", "left staff", "no longer staff",
 )
+# Weak words only count as "take everything" when no specific role is named.
+STAFF_REMOVE_KEYWORDS = STAFF_STRONG_REMOVE_KEYWORDS + ("removed", "remove", "none")
+# In a DEMOTIONS section (or a line saying demoted/remove/take), the role listed is TAKEN AWAY
+# instead of given. Set to False to make demotions give the listed role (demote *to* it).
+DEMOTION_TAKES_ROLE = True
 STAFF_ARROW_RE = re.compile(r"\s*(?:-+>|=+>|[—–]+>|→|➜|➡️?)\s*")
 
 db.execute("""CREATE TABLE IF NOT EXISTS staff_updates_done (
@@ -8846,17 +8851,89 @@ def parse_staff_update_text(text):
         has_arrow = bool(STAFF_ARROW_RE.search(line))
         low = line.casefold()
         if not has_arrow:
-            if "promotion" in low:
+            # A header line (no pings in it) just switches the section.
+            if "<@" not in line and "promotion" in low:
                 section = "promotion"
-            elif "demotion" in low:
+                continue
+            if "<@" not in line and "demotion" in low:
                 section = "demotion"
+                continue
+            # No arrow: keep the line, it gets split into person + role later.
+            entries.append({"section": section, "who": None, "target": None, "line": line, "arrow": False})
             continue
         left, right = STAFF_ARROW_RE.split(line, maxsplit=1)
         left = re.sub(r"^[\s>*\-•·#~`]+", "", left).strip(" *~`")
         right = right.strip()
         if left and right:
-            entries.append({"section": section, "who": left, "target": right, "line": line})
+            entries.append({"section": section, "who": left, "target": right, "line": line, "arrow": True})
     return entries
+
+
+_LOOSE_FILLER_WORDS = {
+    "is", "now", "to", "as", "a", "an", "the", "promoted", "demoted", "promote", "demote",
+    "gets", "get", "got", "will", "be", "becomes", "become", "moved", "move", "new", "role",
+    "rank", "of",
+}
+
+
+def _split_loose_line(guild, line):
+    """Split a line with NO arrow into (person, role-text), or None if it isn't a staff change.
+
+    Works for things like:
+      @Geek @Trial Moderator        @Geek Trial Moderator        @Geek - trial mod
+      Geek Trial Moderator          Geek is now Head Admin       @Astral off staff team
+    """
+    text = re.sub(r"^[\s>*\-•·#~`]+", "", line).strip(" *~`")
+
+    # 1) A user ping: that's the person, everything else is the role text.
+    user_ping = re.search(r"<@!?(\d{15,22})>", text)
+    if user_ping:
+        rest = (text[:user_ping.start()] + " " + text[user_ping.end():]).strip()
+        rest = re.sub(r"^[\s:,\-–—]+|[\s:,\-–—]+$", "", rest)
+        return (user_ping.group(0), rest) if rest else None
+
+    # 2) A role ping (ignoring the Staff Team ping): the name before it is the person.
+    for role_ping in re.finditer(r"<@&(\d{15,22})>", text):
+        if int(role_ping.group(1)) == STAFF_TEAM_ROLE_ID:
+            continue
+        who = re.sub(r"[\s:,\-–—]+$", "", text[:role_ping.start()]).strip()
+        return (who, text[role_ping.start():]) if who else None
+
+    # 3) Plain text: find a staff role name (or "off staff team") inside the line.
+    cleaned = _norm_name(text)
+    if not cleaned:
+        return None
+    phrases = []
+    for kw in STAFF_REMOVE_KEYWORDS:
+        if kw != "none":
+            phrases.append(_norm_name(kw))
+    abbreviations = {"moderator": "mod", "senior": "sr", "junior": "jr", "assistant": "asst"}
+    for rid in PROMOTION_LADDER:
+        role = guild.get_role(rid)
+        if role is None or not _norm_name(role.name):
+            continue
+        variants = [[]]
+        for word in _norm_name(role.name).split():
+            options = [word] + ([abbreviations[word]] if word in abbreviations else [])
+            variants = [v + [o] for v in variants for o in options]
+        phrases.extend(" ".join(v) for v in variants)
+
+    best = None  # (start, -length, end)
+    for phrase in phrases:
+        if not phrase:
+            continue
+        found = re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", cleaned)
+        if found:
+            candidate = (found.start(), -len(phrase), found.end())
+            if best is None or candidate < best:
+                best = candidate
+    if best is None:
+        return None
+    words = cleaned[:best[0]].split()
+    while words and words[-1] in _LOOSE_FILLER_WORDS:
+        words.pop()
+    who = " ".join(words)
+    return (who, cleaned[best[0]:]) if who else None
 
 
 async def _resolve_staff_member(guild, who):
@@ -8906,23 +8983,59 @@ def _resolve_target_roles(guild, target_text):
     if roles:
         return roles, False, None
     low = target_text.casefold()
-    if any(k in low for k in STAFF_REMOVE_KEYWORDS):
+    if any(k in low for k in STAFF_STRONG_REMOVE_KEYWORDS):
         return [], True, None
-    cleaned = _norm_name(target_text)
+
+    # No role ping: match the typed text against the staff ladder role names.
+    # Handles "Trial Moderator", "trial mod", "sr mod", "jr admin", "promoted to head admin", etc.
+    aliases = {"mod": "moderator", "mods": "moderator", "sr": "senior", "jr": "junior", "asst": "assistant"}
+    cleaned = " ".join(aliases.get(w, w) for w in _norm_name(target_text).split())
+    ladder = []
     for rid in PROMOTION_LADDER:
         role = guild.get_role(rid)
-        if role and _norm_name(role.name) == cleaned:
+        if role and _norm_name(role.name):
+            ladder.append((role, _norm_name(role.name)))
+    for role, name in ladder:
+        if name == cleaned:
             return [role], False, None
-    return [], False, "I couldn't tell which role that is (ping the role after the arrow)"
+    inside = [
+        (role, name) for role, name in ladder
+        if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", cleaned)
+    ]
+    if inside:
+        # "senior moderator" beats "moderator" when both appear in the text
+        return [max(inside, key=lambda pair: len(pair[1]))[0]], False, None
+    if any(re.search(rf"(?<!\w){re.escape(k)}(?!\w)", low) for k in ("removed", "remove", "none")):
+        return [], True, None
+    return [], False, "I couldn't tell which role that is (use the role's name after the arrow)"
 
 
-async def _apply_staff_change(guild, member, new_role, remove_all):
-    """Give new_role (if any), then take away old ladder roles. Returns (ok, detail)."""
+async def _apply_staff_change(guild, member, new_role, remove_all, take_away=False):
+    """Give new_role (if any), then take away old ladder roles. Returns (ok, detail).
+
+    take_away=True (demotions): new_role is TAKEN AWAY from the member and nothing is given.
+    """
     me = guild.me
     if me is None:
         return False, "I couldn't resolve my own member"
     if not me.guild_permissions.manage_roles:
         return False, "I need the **Manage Roles** permission"
+
+    if take_away and new_role is not None:
+        if new_role.id not in PROMOTION_LADDER:
+            return False, f"{new_role.mention} isn't a role this system can take away"
+        if new_role not in member.roles:
+            return True, f"they don't have {new_role.mention}, nothing to remove"
+        if new_role.managed or new_role >= me.top_role:
+            return False, f"my bot role must be **above** {new_role.mention} to remove it"
+        try:
+            await member.remove_roles(new_role, reason="Staff demotion (auto)")
+        except discord.Forbidden:
+            return False, "Discord blocked the role change (check my role is above theirs)"
+        except discord.HTTPException:
+            logger.exception("Staff demotion failed for %s", member.id)
+            return False, "Discord couldn't complete the role change"
+        return True, f"removed {new_role.mention}"
 
     ladder = [r for r in (guild.get_role(rid) for rid in PROMOTION_LADDER) if r]
     staff_role = guild.get_role(STAFF_TEAM_ROLE_ID)
@@ -8979,48 +9092,71 @@ async def process_staff_update_message(message, *, announce=True):
     if claim.rowcount == 0:
         return None
 
-    lines, ok_count = [], 0
+    lines, ok_count, attempted = [], 0, 0
     for entry in entries:
-        who = entry["who"]
+        loose = not entry.get("arrow", True)
+        who, target = entry["who"], entry["target"]
+        if loose:
+            # No arrow on this line. Only act when both a person and a role are clear;
+            # ordinary chat lines are ignored silently.
+            split = _split_loose_line(guild, entry["line"])
+            if split is None:
+                continue
+            who, target = split
         shown = discord.utils.escape_markdown(discord.utils.escape_mentions(who))[:60]
         member, err = await _resolve_staff_member(guild, who)
         if member is None:
-            lines.append(f"⚠️ **{shown}** — {err}")
+            if not loose:
+                attempted += 1
+                lines.append(f"⚠️ **{shown}** — {err}")
             continue
-        roles, remove_all, role_err = _resolve_target_roles(guild, entry["target"])
+        roles, remove_all, role_err = _resolve_target_roles(guild, target)
         if role_err:
-            lines.append(f"⚠️ {member.mention} — {role_err}")
+            if not loose:
+                attempted += 1
+                lines.append(f"⚠️ {member.mention} — {role_err}")
             continue
+        attempted += 1
         if len(roles) > 1:
             lines.append(f"⚠️ {member.mention} — more than one role was pinged; use one role per line")
             continue
         new_role = roles[0] if roles else None
-        ok, detail = await _apply_staff_change(guild, member, new_role, remove_all)
+        take_away = bool(
+            DEMOTION_TAKES_ROLE and new_role is not None and not remove_all
+            and (
+                entry["section"] == "demotion"
+                or re.search(r"(?<!\w)(demot\w*|take|taken|remove|removed)(?!\w)", entry["line"], re.I)
+            )
+        )
+        ok, detail = await _apply_staff_change(guild, member, new_role, remove_all, take_away=take_away)
         if ok:
             ok_count += 1
-            tag = "off staff team" if remove_all else ("promotion" if entry["section"] == "promotion" else
-                                                       "demotion" if entry["section"] == "demotion" else "update")
+            if remove_all:
+                tag = "off staff team"
+            elif take_away:
+                tag = "demotion"
+            else:
+                tag = "promotion" if entry["section"] == "promotion" else "update"
             lines.append(f"✅ {member.mention} — {tag}: {detail}")
         else:
             lines.append(f"⚠️ {member.mention} — {detail}")
 
-    if announce:
-        embed = build_galaxy_embed(
-            "\n".join(lines)[:3900],
-            title="GALAXY  /  STAFF UPDATE",
-            color=SUCCESS_COLOR if ok_count == len(entries) else WARN_COLOR,
-            footer=f"GALAXY  ·  {ok_count}/{len(entries)} applied",
-        )
-        try:
-            await message.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-        except (discord.Forbidden, discord.HTTPException):
-            logger.exception("Could not post staff update summary")
-    asyncio.create_task(send_mod_log(
-        guild,
-        f"🎖️ **Staff promotions/demotions processed**\nMessage: {message.jump_url}\n"
-        f"Applied: **{ok_count}/{len(entries)}**\n" + "\n".join(lines)[:1500],
-    ))
-    return len(entries)
+    if attempted == 0:
+        # Nothing in this message was a staff change (just chat), so don't mark it as used.
+        db.execute("DELETE FROM staff_updates_done WHERE guild_id=? AND message_id=?", (guild.id, message.id))
+        db.commit()
+        return 0
+
+    # The summary goes to the logs channel only; nothing is posted in the promotions channel.
+    summary = discord.Embed(
+        title="GALAXY  /  STAFF UPDATE",
+        description=("\n".join(lines)[:3700] + f"\n\n[Jump to post]({message.jump_url})"),
+        color=SUCCESS_COLOR if ok_count == attempted else WARN_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    summary.set_footer(text=f"GALAXY  ·  {ok_count}/{attempted} applied  ·  STAFF LOG")
+    asyncio.create_task(send_mod_log(guild, summary))
+    return attempted
 
 
 async def _staff_update_listener(message):
@@ -9082,8 +9218,12 @@ async def staffupdate_cmd(ctx, message_ref: str = None):
         return await ctx.send("That post was already processed, so I didn't change any roles again.")
     if result == 0:
         return await ctx.send(
-            "I couldn't find any `name --> @role` lines in that message."
+            "I couldn't find any `name --> role` lines in that message."
         )
+    try:
+        await ctx.message.add_reaction("✅")
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
 
 
 if not TOKEN:
