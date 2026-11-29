@@ -2095,6 +2095,8 @@ async def on_ready():
         bot.galaxy_leaderboard_task = asyncio.create_task(galaxy_leaderboard_scheduler())
     if not getattr(bot, "auto_code_task", None) or bot.auto_code_task.done():
         bot.auto_code_task = asyncio.create_task(auto_code_scheduler())
+    if not getattr(bot, "tempban_task", None) or bot.tempban_task.done():
+        bot.tempban_task = asyncio.create_task(tempban_scheduler())
     # Partnership requirements panel is intentionally not auto-posted on startup.
 
 
@@ -5635,6 +5637,7 @@ async def ban(ctx, target_input: str, *, reason="No reason provided"):
                 await _undo_dm(dm_msg)
                 raise
     sanction_id = record_sanction(ctx.guild.id, target_id, ctx.author.id, "Ban", reason)
+    clear_temp_ban(ctx.guild.id, target_id)  # a permanent ban cancels any pending auto-unban
     panel = build_mod_action_embed(
         action_title="Member banned",
         member_display=f"{target_label}\n`{target_id}`",
@@ -5656,6 +5659,7 @@ async def unban(ctx, user_id: int, *, reason="No reason provided"):
         await ctx.guild.unban(user, reason=f"{ctx.author}: {reason}")
     except discord.NotFound:
         return await ctx.send("I couldn’t find an active ban for that ID. Check the ID and try again.")
+    clear_temp_ban(ctx.guild.id, user.id)
     dm_msg = await dm_mod_action(user, action="Unban", moderator=ctx.author, reason=reason,
                                  guild=ctx.guild, color=SUCCESS_COLOR)
     panel = build_mod_action_embed(
@@ -5776,6 +5780,7 @@ async def blacklist_user(ctx, user: FlexibleUser, *, reason="Blacklisted"):
     )
     db.commit()
     sanction_id = record_sanction(ctx.guild.id, user.id, ctx.author.id, "Blacklist", reason)
+    clear_temp_ban(ctx.guild.id, user.id)  # never auto-unban a blacklisted user
     panel = build_mod_action_embed(
         action_title="GALAXY  /  BLACKLIST",
         member_display=f"{user}\n`{user.id}`",
@@ -6119,38 +6124,161 @@ async def clear_messages(ctx, target_or_amount: str = None, amount: int = None):
         logger.warning("Clear command HTTP error in channel %s: %s", ctx.channel.id, exc)
         await ctx.send("Discord prevented deleting some of those messages. Try again with a smaller amount.")
 
-@bot.command()
+def _staff_role_ids_for_lock():
+    """Roles that should keep send access when a channel is locked."""
+    return set(PERM1_ROLE_IDS) | {
+        ROLE_IDS.get("main_founder"), ROLE_IDS.get("founder"), ROLE_IDS.get("co_owner"),
+        ROLE_IDS.get("dev"), ROLE_IDS.get("axelle"), ROLE_IDS.get("drc"), ROLE_IDS.get("senior_drc"),
+    }
+
+
+async def _apply_channel_lock(channel, moderator, *, lock: bool):
+    """Change overwrites so non-staff cannot (or can) send messages.
+
+    - Always set @everyone send_messages to False (lock) or None (unlock = inherit).
+    - On lock: any role overwrite that allows send_messages is forced to False,
+      except staff ladder roles. The Member role is always denied on lock so an
+      explicit Allow on that role cannot bypass +lock.
+    - On unlock: those non-staff send_messages overwrites are cleared back to inherit.
+    Returns (ok, detail_or_error).
+    """
+    reason = f"Channel {'locked' if lock else 'unlocked'} by {moderator}"
+    staff_ids = {rid for rid in _staff_role_ids_for_lock() if rid}
+    targets = []
+
+    everyone = channel.overwrites_for(channel.guild.default_role)
+    everyone.send_messages = False if lock else None
+    targets.append((channel.guild.default_role, everyone))
+
+    for target, ow in list(channel.overwrites.items()):
+        if not isinstance(target, discord.Role):
+            continue
+        if target.is_default():
+            continue
+        if target.id in staff_ids:
+            continue
+        is_member_role = target.id == MEMBER_ROLE_ID
+        if ow.send_messages is True or (lock and is_member_role):
+            patched = channel.overwrites_for(target)
+            patched.send_messages = False if lock else None
+            targets.append((target, patched))
+        elif not lock and ow.send_messages is False:
+            patched = channel.overwrites_for(target)
+            patched.send_messages = None
+            targets.append((target, patched))
+
+    member_role = channel.guild.get_role(MEMBER_ROLE_ID)
+    if member_role is not None and all(
+        not (isinstance(t, discord.Role) and t.id == member_role.id) for t, _ in targets
+    ):
+        patched = channel.overwrites_for(member_role)
+        if lock:
+            patched.send_messages = False
+            targets.append((member_role, patched))
+        elif patched.send_messages is False:
+            patched.send_messages = None
+            targets.append((member_role, patched))
+
+    try:
+        for target, overwrite in targets:
+            await channel.set_permissions(target, overwrite=overwrite, reason=reason)
+    except discord.Forbidden:
+        return False, (
+            "I don’t have permission to edit channel overwrites here. "
+            "I need **Manage Channels** / **Manage Permissions**, and my role must be high enough."
+        )
+    except discord.HTTPException as exc:
+        logger.exception("Channel lock/unlock failed for %s", channel.id)
+        return False, f"Discord rejected the permission change: {exc}"
+    return True, f"updated {len(targets)} overwrite(s)"
+
+
+@bot.command(name="lock")
+@commands.guild_only()
 @require_perm1()
-async def lock(ctx):
-    overwrite = ctx.channel.overwrites_for(ctx.guild.default_role)
-    overwrite.send_messages = False
-    await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite, reason=f"Channel locked by {ctx.author}")
+async def lock(ctx, channel: discord.TextChannel = None):
+    """Lock a channel so members can’t send messages. +lock [#channel]"""
+    channel = channel or ctx.channel
+    if not isinstance(channel, (discord.TextChannel, discord.VoiceChannel, discord.ForumChannel, discord.StageChannel)):
+        return await ctx.send("I can only lock text, voice, forum, or stage channels.")
+
+    ok, detail = await _apply_channel_lock(channel, ctx.author, lock=True)
+    if not ok:
+        return await ctx.send(embed=build_galaxy_embed(
+            detail, title="GALAXY  /  CHANNEL LOCK", color=ERROR_COLOR, footer="GALAXY  ·  STAFF ACTION",
+        ))
+
+    try:
+        channel = await ctx.guild.fetch_channel(channel.id)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        pass
+    final = channel.overwrites_for(channel.guild.default_role)
+    verified = final.send_messages is False
+    body = (
+        f"{channel.mention} is locked.\n"
+        "Members can't send messages here until it's unlocked."
+    )
+    if not verified:
+        body += (
+            "\n\n"
+            "\u26a0\ufe0f @everyone still has send access — "
+            "check my **Manage Permissions** and role height."
+        )
+
     await ctx.send(
         embed=build_galaxy_embed(
-            f"{ctx.channel.mention} is locked.\nMembers can’t send messages here until it’s unlocked.",
+            body,
             title="GALAXY  /  CHANNEL LOCKED",
             color=WARN_COLOR,
             footer="GALAXY  ·  STAFF ACTION",
         )
     )
-    await send_mod_log(ctx.guild, f"🔒 **Channel locked**\nChannel: {ctx.channel.mention}\nBy: {ctx.author} (`{ctx.author.id}`)")
+    await send_mod_log(
+        ctx.guild,
+        (
+            f"🔒 **Channel locked**\n"
+            f"Channel: {channel.mention}\n"
+            f"By: {ctx.author} (`{ctx.author.id}`)\n"
+            f"{detail}"
+        ),
+    )
 
 
-@bot.command()
+@bot.command(name="unlock")
+@commands.guild_only()
 @require_perm1()
-async def unlock(ctx):
-    overwrite = ctx.channel.overwrites_for(ctx.guild.default_role)
-    overwrite.send_messages = None
-    await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite, reason=f"Channel unlocked by {ctx.author}")
+async def unlock(ctx, channel: discord.TextChannel = None):
+    """Unlock a channel so members can chat again. +unlock [#channel]"""
+    channel = channel or ctx.channel
+    if not isinstance(channel, (discord.TextChannel, discord.VoiceChannel, discord.ForumChannel, discord.StageChannel)):
+        return await ctx.send("I can only unlock text, voice, forum, or stage channels.")
+
+    ok, detail = await _apply_channel_lock(channel, ctx.author, lock=False)
+    if not ok:
+        return await ctx.send(embed=build_galaxy_embed(
+            detail, title="GALAXY  /  CHANNEL UNLOCK", color=ERROR_COLOR, footer="GALAXY  ·  STAFF ACTION",
+        ))
+
     await ctx.send(
         embed=build_galaxy_embed(
-            f"{ctx.channel.mention} is unlocked.\nMembers can chat here again.",
+            (
+                f"{channel.mention} is unlocked.\n"
+                "Members can chat here again."
+            ),
             title="GALAXY  /  CHANNEL UNLOCKED",
             color=SUCCESS_COLOR,
             footer="GALAXY  ·  STAFF ACTION",
         )
     )
-    await send_mod_log(ctx.guild, f"🔓 **Channel unlocked**\nChannel: {ctx.channel.mention}\nBy: {ctx.author} (`{ctx.author.id}`)")
+    await send_mod_log(
+        ctx.guild,
+        (
+            f"🔓 **Channel unlocked**\n"
+            f"Channel: {channel.mention}\n"
+            f"By: {ctx.author} (`{ctx.author.id}`)\n"
+            f"{detail}"
+        ),
+    )
 
 
 @bot.command()
@@ -7720,6 +7848,40 @@ async def help(ctx):
         )
     embed.set_footer(text=f"GALAXY  ·  COMMAND GUIDE  ·  Prefix: {P}" + ("  ·  Staff view" if is_staff else ""))
     await ctx.send(embed=embed)
+
+    # Second panel (kept separate so neither embed hits Discord's size limit).
+    more = discord.Embed(title="GALAXY  /  MORE COMMANDS", color=GALAXY_COLOR, timestamp=discord.utils.utcnow())
+    more.add_field(
+        name="MEMBER EXTRAS",
+        value=(
+            f"`{P}icon`  `{P}banner [@user]`  `{P}boosters`  `{P}timestamp <2h/3d/now>`  `{P}color <#hex>`\n"
+            f"`{P}calc <math>` (also `{P}math`)  `{P}rate <anything>`  `{P}ship @a [@b]`\n"
+            f"`{P}hug @user`  `{P}pat @user`"
+        ),
+        inline=False,
+    )
+    if is_staff:
+        more.add_field(
+            name="STAFF  /  EXTRA MODERATION",
+            value=(
+                f"`{P}tempban @user <time> [reason]` (Perm 5+) — auto-unbans · `{P}tempbans` · `{P}baninfo <id>`\n"
+                f"`{P}vckick @user [reason]`  `{P}vcmove @user <voice channel>` (Perm 2+)\n"
+                f"`{P}mutelist` — who is timed out (Perm 1+)\n"
+                f"`{P}case <id>` (Perm 1+)  `{P}reason <id> <new reason>` (Perm 2+)"
+            ),
+            inline=False,
+        )
+        more.add_field(
+            name="STAFF  /  EXTRA TOOLS",
+            value=(
+                f"`{P}hide [#channel]` / `{P}unhide [#channel]` (Perm 2+)\n"
+                f"`{P}dm @user <message>` (Perm 3+) — DMs them through the bot, logged\n"
+                f"`{P}say [#channel] <text>` (Perm 5+) — posts as the bot, logged"
+            ),
+            inline=False,
+        )
+    more.set_footer(text=f"GALAXY  ·  COMMAND GUIDE  ·  Prefix: {P}")
+    await ctx.send(embed=more)
 
 @bot.event
 async def on_command_error(ctx, error):
@@ -11559,6 +11721,1304 @@ async def announce_cmd(ctx, *, args: str = ""):
         ctx.guild,
         f"📢 **Announcement**\nBy: {ctx.author} (`{ctx.author.id}`)\nChannel: {channel.mention}\nText: {text[:900]}",
     ))
+
+
+# #############################################################################
+# PART 11: MORE STAFF + MEMBER COMMANDS
+#
+#  STAFF
+#   +tempban @user <time> [reason]   Ban that unbans itself on schedule        (Perm 5+)
+#   +tempbans                        Everyone with an active temp ban          (Perm 4+)
+#   +baninfo <user id>               Ban reason / temp-ban timer / blacklist   (Perm 4+)
+#   +vckick @user [reason]           Disconnect someone from voice             (Perm 2+)
+#   +vcmove @user <voice channel>    Move someone to another voice channel     (Perm 2+)
+#   +hide / +unhide [#channel]       Hide or show a channel for @everyone      (Perm 2+)
+#   +case <id>                       Look up one sanction by its case number   (Perm 1+)
+#   +reason <id> <new reason>        Edit the reason on a case                 (Perm 2+)
+#   +mutelist                        Who is timed out right now                (Perm 1+)
+#   +dm @user <message>              DM a member through the bot (logged)      (Perm 3+)
+#   +say [#channel] <text>           Make the bot post a message (logged)      (Perm 5+)
+#  MEMBER (everyone)
+#   +icon  +banner [@user]  +ship  +rate  +hug  +pat  +calc  +timestamp  +color  +boosters
+# #############################################################################
+import ast
+import hashlib
+import operator
+from typing import Optional
+
+PART11_MEMBER_COMMANDS = {
+    "icon", "servericon", "guildicon", "banner", "ship", "rate", "hug", "pat",
+    "calc", "calculate", "math", "timestamp", "ts", "color", "colour",
+    "boosters", "boosts",
+}
+MEMBER_ALLOWED_COMMANDS.update(PART11_MEMBER_COMMANDS)
+AUTO_DELETE_COMMANDS.update({"say", "dm"})
+
+db.execute("""CREATE TABLE IF NOT EXISTS temp_bans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    moderator_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    UNIQUE(guild_id, user_id)
+)""")
+db.commit()
+
+TEMPBAN_MAX_SECONDS = 365 * 86400
+
+
+def clear_temp_ban(guild_id, user_id):
+    """Forget a scheduled auto-unban (called when someone is perma-banned, blacklisted or unbanned)."""
+    db.execute("DELETE FROM temp_bans WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+    db.commit()
+
+
+async def tempban_scheduler():
+    """Every 30s: unban anyone whose temporary ban has run out. Survives restarts (stored in the DB)."""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            now_ts = int(datetime.now(timezone.utc).timestamp())
+            rows = db.execute(
+                "SELECT id, guild_id, user_id, moderator_id, reason FROM temp_bans WHERE expires_at<=?",
+                (now_ts,),
+            ).fetchall()
+            for row_id, guild_id, user_id, mod_id, reason in rows:
+                guild = bot.get_guild(guild_id)
+                if guild is None:
+                    continue  # not in that server right now; try again next pass
+                try:
+                    await guild.unban(discord.Object(id=user_id), reason="Temporary ban expired")
+                except discord.NotFound:
+                    pass  # they were already unbanned by hand
+                except (discord.Forbidden, discord.HTTPException):
+                    logger.exception("Could not auto-unban %s in guild %s", user_id, guild_id)
+                    continue
+                db.execute("DELETE FROM temp_bans WHERE id=?", (row_id,))
+                db.commit()
+                await dm_mod_action(
+                    discord.Object(id=user_id), action="Temporary ban ended", moderator=bot.user,
+                    reason="Your temporary ban has expired. You are welcome to rejoin the server.",
+                    guild=guild, color=SUCCESS_COLOR,
+                )
+                await send_mod_log(
+                    guild,
+                    f"♻️ **Temp ban expired (auto-unban)**\nUser ID: `{user_id}`\n"
+                    f"Original mod: <@{mod_id}>\nOriginal reason: {reason}",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("tempban_scheduler pass failed")
+        await asyncio.sleep(30)
+
+
+# ------------------------------ STAFF: TEMPBAN -----------------------------
+@bot.command(name="tempban", aliases=["tban"])
+@commands.guild_only()
+@require_staff_rank(5)
+async def tempban_cmd(ctx, user: FlexibleUser, duration: str, *, reason="No reason provided"):
+    """Ban someone for a set time, then unban them automatically. +tempban @user 7d reason"""
+    try:
+        seconds = parse_duration_seconds(duration)
+    except ValueError:
+        return await ctx.send(
+            "Invalid duration. Examples: `12h`, `3d`, `2w` (max **365 days**). A bare number means minutes."
+        )
+    if seconds < 60 or seconds > TEMPBAN_MAX_SECONDS:
+        return await ctx.send("A temporary ban must be between **1 minute and 365 days**.")
+    reason = (reason or "No reason provided").strip()[:900] or "No reason provided"
+    member = ctx.guild.get_member(user.id)
+    if member is not None and not can_moderate_target(ctx, member):
+        return await ctx.send("You can’t ban that member because of role hierarchy.")
+    label = format_duration_label(seconds)
+    expires_at = int(datetime.now(timezone.utc).timestamp()) + seconds
+
+    # DM first: once banned they usually can't be reached any more.
+    dm_msg = await dm_mod_action(
+        user, action="Temporary ban", moderator=ctx.author, reason=reason, guild=ctx.guild,
+        duration=label, color=ERROR_COLOR,
+        note=f"You will be unbanned automatically <t:{expires_at}:R>.",
+    )
+    try:
+        await ctx.guild.ban(discord.Object(id=user.id), reason=f"Tempban ({label}) by {ctx.author}: {reason}")
+    except discord.Forbidden:
+        await _undo_dm(dm_msg)
+        return await ctx.send("I don’t have permission to ban that user. Check my role is above theirs and I have Ban Members.")
+    except discord.HTTPException:
+        await _undo_dm(dm_msg)
+        logger.exception("Tempban failed for %s", user.id)
+        return await ctx.send("Discord blocked the ban. Please try again.")
+
+    db.execute(
+        "INSERT OR REPLACE INTO temp_bans(guild_id,user_id,moderator_id,reason,expires_at) VALUES(?,?,?,?,?)",
+        (ctx.guild.id, user.id, ctx.author.id, reason, expires_at),
+    )
+    db.commit()
+    sanction_id = record_sanction(ctx.guild.id, user.id, ctx.author.id, "Tempban", reason,
+                                  details=f"Duration: {label}")
+    panel = build_mod_action_embed(
+        action_title="Member temporarily banned",
+        member_display=f"<@{user.id}>\n`{user.id}`",
+        reason=reason,
+        moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
+        case_id=sanction_id,
+        extra_fields=[
+            ("Duration", f"**{label}**", True),
+            ("Unbans", f"<t:{expires_at}:R>", True),
+            dm_status_field(dm_msg),
+        ],
+        color=ERROR_COLOR,
+    )
+    await ctx.send(embed=panel)
+    await send_mod_log(
+        ctx.guild,
+        f"⏱️ **Temp ban**\nUser: {user} (`{user.id}`)\nDuration: {label}\n"
+        f"Moderator: {ctx.author} (`{ctx.author.id}`)\nReason: {reason}\nCase: #{sanction_id}",
+    )
+
+
+@bot.command(name="tempbans", aliases=["tbans", "activetempbans"])
+@commands.guild_only()
+@require_ban()
+async def tempbans_cmd(ctx):
+    """List every active temporary ban and when it ends."""
+    rows = db.execute(
+        "SELECT user_id, moderator_id, reason, expires_at FROM temp_bans "
+        "WHERE guild_id=? ORDER BY expires_at LIMIT 25",
+        (ctx.guild.id,),
+    ).fetchall()
+    embed = discord.Embed(title="GALAXY  /  ACTIVE TEMP BANS", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow())
+    if not rows:
+        embed.description = "Nobody is temp banned right now."
+    else:
+        lines = []
+        for user_id, mod_id, reason, expires_at in rows:
+            safe = discord.utils.escape_markdown(discord.utils.escape_mentions(reason or "No reason"))[:120]
+            lines.append(f"<@{user_id}> (`{user_id}`) · ends <t:{expires_at}:R>\n┗ by <@{mod_id}> · {safe}")
+        embed.description = "\n".join(lines)[:4000]
+    embed.set_footer(text=f"GALAXY  ·  {len(rows)} active  ·  STAFF ACTION")
+    await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="baninfo", aliases=["checkban"])
+@commands.guild_only()
+@require_ban()
+async def baninfo_cmd(ctx, user_id: int):
+    """Look up why someone is banned. +baninfo <user id>"""
+    try:
+        entry = await ctx.guild.fetch_ban(discord.Object(id=user_id))
+    except discord.NotFound:
+        return await ctx.send("That user isn’t banned in this server.")
+    except (discord.Forbidden, discord.HTTPException):
+        return await ctx.send("I couldn’t read the ban list. I need the **Ban Members** permission.")
+    embed = discord.Embed(title="GALAXY  /  BAN INFO", color=ERROR_COLOR, timestamp=discord.utils.utcnow())
+    embed.add_field(name="User", value=f"{entry.user}\n`{entry.user.id}`", inline=True)
+    embed.add_field(
+        name="Reason",
+        value=discord.utils.escape_markdown(discord.utils.escape_mentions(entry.reason or "No reason recorded"))[:1024],
+        inline=False,
+    )
+    temp = db.execute(
+        "SELECT expires_at FROM temp_bans WHERE guild_id=? AND user_id=?", (ctx.guild.id, user_id)
+    ).fetchone()
+    if temp:
+        embed.add_field(name="Temp ban", value=f"Unbans <t:{temp[0]}:R>", inline=True)
+    if db.execute("SELECT 1 FROM blacklist WHERE guild_id=? AND user_id=?", (ctx.guild.id, user_id)).fetchone():
+        embed.add_field(name="Blacklisted", value="Yes — re-banned automatically if unbanned by hand.", inline=False)
+    embed.set_thumbnail(url=entry.user.display_avatar.url)
+    embed.set_footer(text="GALAXY  ·  STAFF ACTION")
+    await ctx.send(embed=embed)
+
+
+# ------------------------------ STAFF: VOICE -------------------------------
+@bot.command(name="vckick", aliases=["vcdisconnect", "disconnect"])
+@commands.guild_only()
+@require_staff_rank(2)
+async def vckick_cmd(ctx, member: FlexibleMember, *, reason="No reason provided"):
+    """Disconnect someone from their voice channel. +vckick @user [reason]"""
+    if not isinstance(member, discord.Member):
+        return await ctx.send("I couldn't find that member in this server.")
+    if not can_moderate_target(ctx, member):
+        return await ctx.send("You can’t VC kick that member because of role hierarchy.")
+    if member.voice is None or member.voice.channel is None:
+        return await ctx.send(f"{member.display_name} isn’t in a voice channel.",
+                              allowed_mentions=discord.AllowedMentions.none())
+    reason = (reason or "No reason provided").strip()[:900] or "No reason provided"
+    channel_name = member.voice.channel.name
+    try:
+        await member.move_to(None, reason=f"{ctx.author}: {reason}")
+    except discord.Forbidden:
+        return await ctx.send("I can’t disconnect them. I need **Move Members** and a higher role.")
+    except discord.HTTPException:
+        logger.exception("vckick failed for %s", member.id)
+        return await ctx.send("Discord couldn’t disconnect them. Are they still in voice?")
+    sanction_id = record_sanction(ctx.guild.id, member.id, ctx.author.id, "VC Kick", reason,
+                                  details=f"Disconnected from {channel_name}")
+    dm_msg = await dm_mod_action(member, action="Voice kick (disconnected)", moderator=ctx.author,
+                                 reason=reason, guild=ctx.guild, case_id=sanction_id)
+    panel = build_mod_action_embed(
+        action_title="Disconnected from voice",
+        member_display=f"{member.mention}\n`{member.id}`",
+        reason=reason,
+        moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
+        case_id=sanction_id,
+        extra_fields=[("Was in", f"**{discord.utils.escape_markdown(channel_name)}**", True), dm_status_field(dm_msg)],
+        color=WARN_COLOR,
+        thumbnail_url=getattr(member.display_avatar, "url", None),
+    )
+    await ctx.send(embed=panel)
+    await send_mod_log(
+        ctx.guild,
+        f"🔌 **VC kick**\nUser: {member} (`{member.id}`)\nFrom: {channel_name}\n"
+        f"Moderator: {ctx.author} (`{ctx.author.id}`)\nReason: {reason}\nCase: #{sanction_id}",
+    )
+
+
+@bot.command(name="vcmove", aliases=["movevc", "vcm"])
+@commands.guild_only()
+@require_staff_rank(2)
+async def vcmove_cmd(ctx, member: FlexibleMember, *, channel: discord.VoiceChannel):
+    """Move someone to another voice channel. +vcmove @user <voice channel name/id>"""
+    if not isinstance(member, discord.Member):
+        return await ctx.send("I couldn't find that member in this server.")
+    if not can_moderate_target(ctx, member):
+        return await ctx.send("You can’t move that member because of role hierarchy.")
+    if member.voice is None or member.voice.channel is None:
+        return await ctx.send(f"{member.display_name} isn’t in a voice channel.",
+                              allowed_mentions=discord.AllowedMentions.none())
+    if member.voice.channel.id == channel.id:
+        return await ctx.send("They’re already in that voice channel.")
+    origin = member.voice.channel.name
+    try:
+        await member.move_to(channel, reason=f"Moved by {ctx.author}")
+    except discord.Forbidden:
+        return await ctx.send("I can’t move them there. I need **Move Members** and access to that channel.")
+    except discord.HTTPException:
+        logger.exception("vcmove failed for %s", member.id)
+        return await ctx.send("Discord couldn’t move them. Are they still in voice?")
+    await ctx.send(
+        embed=build_galaxy_embed(
+            f"Moved {member.mention} from **{discord.utils.escape_markdown(origin)}** to {channel.mention}.",
+            title="GALAXY  /  VC MOVE", color=SUCCESS_COLOR, footer="GALAXY  ·  STAFF ACTION",
+        ),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    asyncio.create_task(send_mod_log(
+        ctx.guild,
+        f"🔀 **VC move**\nUser: {member} (`{member.id}`)\n{origin} → {channel.name}\n"
+        f"By: {ctx.author} (`{ctx.author.id}`)",
+    ))
+
+
+# ------------------------------ STAFF: CHANNELS ----------------------------
+@bot.command(name="hide", aliases=["hidechannel"])
+@commands.guild_only()
+@require_staff_rank(2)
+async def hide_cmd(ctx, channel: Optional[discord.TextChannel] = None):
+    """Hide a channel from @everyone. +hide [#channel]"""
+    channel = channel or ctx.channel
+    overwrite = channel.overwrites_for(ctx.guild.default_role)
+    if overwrite.view_channel is False:
+        return await ctx.send(f"{channel.mention} is already hidden.")
+    overwrite.view_channel = False
+    try:
+        await channel.set_permissions(ctx.guild.default_role, overwrite=overwrite,
+                                      reason=f"Hidden by {ctx.author}")
+    except discord.Forbidden:
+        return await ctx.send("I don’t have permission to edit that channel. I need **Manage Channels / Permissions**.")
+    except discord.HTTPException:
+        return await ctx.send("Discord couldn’t hide that channel. Please try again.")
+    await ctx.send(f"🙈 {channel.mention} is now hidden from @everyone.")
+    asyncio.create_task(send_mod_log(
+        ctx.guild, f"🙈 **Channel hidden**\nChannel: {channel.mention}\nBy: {ctx.author} (`{ctx.author.id}`)"))
+
+
+@bot.command(name="unhide", aliases=["unhidechannel"])
+@commands.guild_only()
+@require_staff_rank(2)
+async def unhide_cmd(ctx, channel: Optional[discord.TextChannel] = None):
+    """Make a hidden channel visible to @everyone again. +unhide [#channel]"""
+    channel = channel or ctx.channel
+    overwrite = channel.overwrites_for(ctx.guild.default_role)
+    if overwrite.view_channel is not False:
+        return await ctx.send(f"{channel.mention} isn’t hidden.")
+    overwrite.view_channel = None
+    try:
+        await channel.set_permissions(ctx.guild.default_role, overwrite=overwrite,
+                                      reason=f"Unhidden by {ctx.author}")
+    except discord.Forbidden:
+        return await ctx.send("I don’t have permission to edit that channel. I need **Manage Channels / Permissions**.")
+    except discord.HTTPException:
+        return await ctx.send("Discord couldn’t unhide that channel. Please try again.")
+    await ctx.send(f"👀 {channel.mention} is visible again.")
+    asyncio.create_task(send_mod_log(
+        ctx.guild, f"👀 **Channel unhidden**\nChannel: {channel.mention}\nBy: {ctx.author} (`{ctx.author.id}`)"))
+
+
+# ------------------------------ STAFF: CASES -------------------------------
+@bot.command(name="case", aliases=["sanction", "lookupcase"])
+@commands.guild_only()
+@require_staff_rank(1)
+async def case_cmd(ctx, case_id: int):
+    """Look up one sanction by its case number. +case 123"""
+    row = db.execute(
+        "SELECT id, user_id, moderator_id, sanction_type, reason, details, created_at "
+        "FROM sanctions WHERE guild_id=? AND id=?",
+        (ctx.guild.id, case_id),
+    ).fetchone()
+    if row is None:
+        return await ctx.send("I couldn’t find a case with that number.")
+    cid, user_id, mod_id, kind, reason, details, created_at = row
+    embed = discord.Embed(title=f"GALAXY  /  CASE #{cid}", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow())
+    embed.add_field(name="Type", value=f"**{kind}**", inline=True)
+    embed.add_field(name="Member", value=f"<@{user_id}>\n`{user_id}`", inline=True)
+    embed.add_field(name="Staff", value=f"<@{mod_id}>\n`{mod_id}`", inline=True)
+    embed.add_field(name="Date", value=_db_time_label(created_at), inline=True)
+    embed.add_field(
+        name="Reason",
+        value=discord.utils.escape_markdown(discord.utils.escape_mentions(reason or "No reason"))[:1024],
+        inline=False,
+    )
+    if details:
+        embed.add_field(name="Details", value=discord.utils.escape_mentions(str(details))[:1024], inline=False)
+    embed.set_footer(text="GALAXY  ·  STAFF ACTION")
+    await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="reason", aliases=["editreason", "casereason"])
+@commands.guild_only()
+@require_staff_rank(2)
+async def reason_cmd(ctx, case_id: int, *, new_reason: str):
+    """Change the reason on a case. +reason <case id> <new reason>"""
+    new_reason = new_reason.strip()[:900]
+    if not new_reason:
+        return await ctx.send(f"Write the new reason too. Example: `{PREFIX}reason 123 spamming in #general`")
+    row = db.execute(
+        "SELECT user_id, sanction_type, reason, source_warning_id FROM sanctions WHERE guild_id=? AND id=?",
+        (ctx.guild.id, case_id),
+    ).fetchone()
+    if row is None:
+        return await ctx.send("I couldn’t find a case with that number.")
+    user_id, kind, old_reason, warning_id = row
+    db.execute("UPDATE sanctions SET reason=? WHERE guild_id=? AND id=?", (new_reason, ctx.guild.id, case_id))
+    if warning_id:
+        db.execute("UPDATE warnings SET reason=? WHERE guild_id=? AND id=?", (new_reason, ctx.guild.id, warning_id))
+    db.commit()
+    await ctx.send(
+        embed=build_galaxy_embed(
+            f"Case **#{case_id}** ({kind}) for <@{user_id}> now reads:\n> "
+            f"{discord.utils.escape_markdown(discord.utils.escape_mentions(new_reason))}",
+            title="GALAXY  /  REASON UPDATED", color=SUCCESS_COLOR, footer="GALAXY  ·  STAFF ACTION",
+        ),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    asyncio.create_task(send_mod_log(
+        ctx.guild,
+        f"✏️ **Case reason edited**\nCase: #{case_id} ({kind}) · User ID: `{user_id}`\n"
+        f"By: {ctx.author} (`{ctx.author.id}`)\nOld: {old_reason}\nNew: {new_reason}",
+    ))
+
+
+@bot.command(name="mutelist", aliases=["timeouts", "muted"])
+@commands.guild_only()
+@require_staff_rank(1)
+async def mutelist_cmd(ctx):
+    """Everyone who is timed out right now."""
+    now = discord.utils.utcnow()
+    muted = [m for m in ctx.guild.members if m.timed_out_until and m.timed_out_until > now]
+    muted.sort(key=lambda m: m.timed_out_until)
+    embed = discord.Embed(title="GALAXY  /  ACTIVE TIMEOUTS", color=GALAXY_ACCENT, timestamp=now)
+    if not muted:
+        embed.description = "Nobody is timed out right now."
+    else:
+        lines = [f"{m.mention} (`{m.id}`) · ends <t:{int(m.timed_out_until.timestamp())}:R>" for m in muted[:25]]
+        if len(muted) > 25:
+            lines.append(f"…and **{len(muted) - 25}** more.")
+        embed.description = "\n".join(lines)
+    embed.set_footer(text=f"GALAXY  ·  {len(muted)} timed out  ·  STAFF ACTION")
+    await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ------------------------------ STAFF: MESSAGING ---------------------------
+@bot.command(name="dm", aliases=["dmuser"])
+@commands.guild_only()
+@require_staff_rank(3)
+async def dm_cmd(ctx, member: FlexibleMember, *, text: str):
+    """DM a member through the bot. It shows who sent it, and it's logged. +dm @user <message>"""
+    if not isinstance(member, discord.Member):
+        return await ctx.send("I couldn't find that member in this server.", delete_after=10)
+    if member.bot:
+        return await ctx.send("I can’t DM bots.", delete_after=10)
+    text = text.strip()[:1800]
+    if not text:
+        return await ctx.send(f"Write a message too. Example: `{PREFIX}dm @user hey, please check your tickets`",
+                              delete_after=10)
+    embed = discord.Embed(
+        title="Message from the staff team",
+        description=discord.utils.escape_mentions(text),
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(name="Server", value=discord.utils.escape_markdown(ctx.guild.name), inline=True)
+    embed.add_field(name="Sent by", value=f"{discord.utils.escape_markdown(ctx.author.display_name)} (`{ctx.author.id}`)", inline=True)
+    embed.set_footer(text="Steal A Galacticrot  ·  staff message")
+    try:
+        await member.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException):
+        return await ctx.send(f"{ctx.author.mention} I couldn’t DM {member.display_name}. Their DMs are closed.",
+                              delete_after=10, allowed_mentions=discord.AllowedMentions.none())
+    await ctx.send(f"✅ Sent your message to **{discord.utils.escape_markdown(member.display_name)}**.", delete_after=8)
+    asyncio.create_task(send_mod_log(
+        ctx.guild,
+        f"💬 **Staff DM**\nTo: {member} (`{member.id}`)\nBy: {ctx.author} (`{ctx.author.id}`)\nMessage: {text[:900]}",
+    ))
+
+
+@bot.command(name="say", aliases=["echo"])
+@commands.guild_only()
+@require_staff_rank(5)
+async def say_cmd(ctx, channel: Optional[discord.TextChannel] = None, *, text: str):
+    """Make the bot post a plain message. It's logged. +say [#channel] <text>"""
+    channel = channel or ctx.channel
+    text = text.strip()[:1900]
+    if not text:
+        return await ctx.send(f"Usage: `{PREFIX}say [#channel] <text>`", delete_after=10)
+    perms = channel.permissions_for(ctx.guild.me)
+    if not (perms.view_channel and perms.send_messages):
+        return await ctx.send(f"I don’t have permission to post in {channel.mention}.", delete_after=10)
+    try:
+        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException):
+        return await ctx.send("Discord wouldn’t let me post that.", delete_after=10)
+    if channel.id != ctx.channel.id:
+        await ctx.send(f"✅ Posted in {channel.mention}.", delete_after=8)
+    asyncio.create_task(send_mod_log(
+        ctx.guild,
+        f"🗣️ **Say**\nBy: {ctx.author} (`{ctx.author.id}`)\nChannel: {channel.mention}\nText: {text[:900]}",
+    ))
+
+
+# ------------------------------ MEMBER: SERVER -----------------------------
+@bot.command(name="icon", aliases=["servericon", "guildicon"])
+@commands.guild_only()
+async def icon_cmd(ctx):
+    """Show the server icon in full size."""
+    if ctx.guild.icon is None:
+        return await ctx.send("This server doesn’t have an icon.")
+    embed = discord.Embed(title=f"{ctx.guild.name}  ·  server icon", color=GALAXY_ACCENT)
+    embed.set_image(url=ctx.guild.icon.with_size(1024).url)
+    embed.set_footer(text="GALAXY  ·  COMMUNITY")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="boosters", aliases=["boosts"])
+@commands.guild_only()
+async def boosters_cmd(ctx):
+    """Who is boosting the server."""
+    boosters = sorted(
+        ctx.guild.premium_subscribers,
+        key=lambda m: m.premium_since or discord.utils.utcnow(),
+    )
+    embed = discord.Embed(title="GALAXY  /  SERVER BOOSTERS", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow())
+    embed.add_field(name="Boosts", value=f"**{ctx.guild.premium_subscription_count}**", inline=True)
+    embed.add_field(name="Level", value=f"**{ctx.guild.premium_tier}**", inline=True)
+    if boosters:
+        lines = [
+            f"{m.mention}" + (f" · since <t:{int(m.premium_since.timestamp())}:D>" if m.premium_since else "")
+            for m in boosters[:30]
+        ]
+        if len(boosters) > 30:
+            lines.append(f"…and **{len(boosters) - 30}** more.")
+        embed.add_field(name=f"Boosters ({len(boosters)})", value="\n".join(lines)[:1024], inline=False)
+    else:
+        embed.add_field(name="Boosters", value="Nobody is boosting right now.", inline=False)
+    embed.set_footer(text="GALAXY  ·  COMMUNITY")
+    await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ------------------------------ MEMBER: PROFILE ----------------------------
+@bot.command(name="banner")
+@commands.guild_only()
+async def banner_cmd(ctx, target_input: str = None):
+    """Show someone's profile banner. +banner [@user]"""
+    if target_input is None:
+        user = ctx.author
+    else:
+        user = await resolve_user_arg(ctx, target_input)
+    try:
+        user = await bot.fetch_user(user.id)  # banners are only on the full user object
+    except (discord.NotFound, discord.HTTPException):
+        return await ctx.send("I couldn’t look that user up.")
+    if user.banner is None:
+        return await ctx.send(
+            f"**{discord.utils.escape_markdown(user.display_name)}** doesn’t have a profile banner.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    embed = discord.Embed(title=f"{user.display_name}  ·  banner", color=user.accent_color or GALAXY_ACCENT)
+    embed.set_image(url=user.banner.with_size(1024).url)
+    embed.set_footer(text="GALAXY  ·  COMMUNITY")
+    await ctx.send(embed=embed)
+
+
+# ------------------------------ MEMBER: FUN --------------------------------
+def _clean_name(value):
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(str(value)))
+
+
+@bot.command(name="ship")
+@commands.guild_only()
+async def ship_cmd(ctx, first: discord.Member, second: discord.Member = None):
+    """Check the compatibility of two people. +ship @a [@b]"""
+    if second is None:
+        first, second = ctx.author, first
+    low, high = sorted((first.id, second.id))
+    percent = int(hashlib.md5(f"{low}:{high}".encode()).hexdigest(), 16) % 101  # same pair, same result
+    if percent >= 90:
+        verdict = "Soulmates. Plan the wedding. 💍"
+    elif percent >= 70:
+        verdict = "Something is definitely there. 💕"
+    elif percent >= 50:
+        verdict = "Could work with a little effort. 🙂"
+    elif percent >= 30:
+        verdict = "Better as friends. 🤝"
+    else:
+        verdict = "Yeah… no. 💀"
+    filled = percent // 10
+    bar = "█" * filled + "░" * (10 - filled)
+    name_a, name_b = first.display_name, second.display_name
+    ship_name = name_a[: max(1, len(name_a) // 2)] + name_b[len(name_b) // 2:]
+    embed = discord.Embed(
+        title="GALAXY  /  SHIP",
+        description=(
+            f"**{_clean_name(name_a)}** × **{_clean_name(name_b)}**\n"
+            f"Ship name: **{_clean_name(ship_name)}**\n\n`{bar}` **{percent}%**\n{verdict}"
+        ),
+        color=GALAXY_ACCENT,
+    )
+    embed.set_footer(text="GALAXY  ·  just for fun")
+    await ctx.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="rate")
+@commands.guild_only()
+async def rate_cmd(ctx, *, thing: str):
+    """Rate anything out of 10. +rate pineapple pizza"""
+    thing = thing.strip()[:100]
+    if not thing:
+        return await ctx.send(f"Tell me what to rate. Example: `{PREFIX}rate pineapple pizza`")
+    score = int(hashlib.md5(thing.lower().encode()).hexdigest(), 16) % 11  # same thing, same score
+    emoji = "💀" if score <= 2 else "😬" if score <= 4 else "🙂" if score <= 6 else "🔥" if score <= 9 else "👑"
+    await ctx.send(
+        f"{emoji} I rate **{_clean_name(thing)}** a **{score}/10**.",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+HUG_LINES = [
+    "{a} gives {b} a big warm hug 🤗",
+    "{a} wraps {b} in the comfiest hug ever 💜",
+    "{a} sneaks up and hugs {b} 🫂",
+    "{a} hugs {b} and refuses to let go 🥹",
+]
+PAT_LINES = [
+    "{a} gently pats {b} on the head ✨",
+    "{a} gives {b} some well-deserved headpats 💫",
+    "{a} pats {b} — good job! 🌟",
+    "{a} pat pat pats {b} 🐾",
+]
+
+
+async def _send_interaction_line(ctx, member, lines, color):
+    a, b = _clean_name(ctx.author.display_name), _clean_name(member.display_name)
+    if member.id == ctx.author.id:
+        text = f"{a} treats themselves to some self-care 💖"
+    elif member.bot:
+        text = f"{a} tries it on **{b}**. The bot appreciates it. 🤖"
+    else:
+        text = random.choice(lines).format(a=f"**{a}**", b=f"**{b}**")
+    await ctx.send(embed=discord.Embed(description=text, color=color),
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="hug")
+@commands.guild_only()
+async def hug_cmd(ctx, member: discord.Member):
+    """Give someone a hug. +hug @user"""
+    await _send_interaction_line(ctx, member, HUG_LINES, GALAXY_ACCENT)
+
+
+@bot.command(name="pat", aliases=["headpat"])
+@commands.guild_only()
+async def pat_cmd(ctx, member: discord.Member):
+    """Give someone a headpat. +pat @user"""
+    await _send_interaction_line(ctx, member, PAT_LINES, GALAXY_ACCENT)
+
+
+# ------------------------------ MEMBER: TOOLS ------------------------------
+_CALC_BIN = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_CALC_UN = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+
+def _calc_eval(node, depth=0):
+    """Evaluate a tiny arithmetic expression safely (no names, calls or attributes)."""
+    if depth > 30:
+        raise ValueError("Too deeply nested")
+    if isinstance(node, ast.Expression):
+        return _calc_eval(node.body, depth + 1)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _CALC_UN:
+        return _CALC_UN[type(node.op)](_calc_eval(node.operand, depth + 1))
+    if isinstance(node, ast.BinOp) and type(node.op) in _CALC_BIN:
+        left = _calc_eval(node.left, depth + 1)
+        right = _calc_eval(node.right, depth + 1)
+        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+            raise ValueError("Exponent too large")
+        result = _CALC_BIN[type(node.op)](left, right)
+        if isinstance(result, int) and result.bit_length() > 4096:
+            raise ValueError("Result too large")
+        return result
+    raise ValueError("Only numbers and + - * / // % ** ( ) are allowed")
+
+
+@bot.command(name="calc", aliases=["calculate", "math"])
+async def calc_cmd(ctx, *, expression: str):
+    """Quick calculator. +calc (12 + 8) * 3 / 2   (use ^ or ** for powers)"""
+    cleaned = expression.strip().replace("^", "**").replace("×", "*").replace("÷", "/").replace(",", "")
+    if not cleaned or len(cleaned) > 200:
+        return await ctx.send("Give me a short math expression, e.g. `+calc (12 + 8) * 3 / 2`.")
+    try:
+        result = _calc_eval(ast.parse(cleaned, mode="eval"))
+    except ZeroDivisionError:
+        return await ctx.send("You can’t divide by zero. 🙃")
+    except (ValueError, SyntaxError, OverflowError, RecursionError, TypeError):
+        return await ctx.send("I couldn’t work that out. I only understand numbers and `+ - * / // % ** ( )`.")
+    if isinstance(result, float):
+        if result != result or result in (float("inf"), float("-inf")):
+            return await ctx.send("That result is too big to show.")
+        shown = f"{int(result):,}" if result.is_integer() and abs(result) < 1e15 else f"{result:,.10g}"
+    else:
+        shown = f"{result:,}"
+    await ctx.send(
+        embed=build_galaxy_embed(
+            f"`{discord.utils.escape_markdown(expression.strip()[:150])}`\n= **{shown[:200]}**",
+            title="GALAXY  /  CALCULATOR", color=GALAXY_ACCENT, footer="GALAXY  ·  COMMUNITY",
+        ),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@bot.command(name="timestamp", aliases=["ts"])
+async def timestamp_cmd(ctx, *, when: str = "now"):
+    """Make Discord timestamps. +timestamp 2h  /  +timestamp 3d  /  +timestamp now"""
+    text = (when or "now").strip().lower()
+    if text.startswith("in "):
+        text = text[3:].strip()
+    base = int(datetime.now(timezone.utc).timestamp())
+    if text == "now":
+        ts = base
+    else:
+        try:
+            ts = base + parse_duration_seconds(text)
+        except ValueError:
+            return await ctx.send("Try a length of time from now, like `30m`, `2h`, `3d` or `1w` (or just `now`).")
+    formats = [("t", "Short time"), ("T", "Long time"), ("d", "Short date"), ("D", "Long date"),
+               ("f", "Short date & time"), ("F", "Full date & time"), ("R", "Relative")]
+    lines = [f"**{label}** · <t:{ts}:{code}>\n`<t:{ts}:{code}>`" for code, label in formats]
+    embed = discord.Embed(title="GALAXY  /  TIMESTAMPS", description="\n".join(lines), color=GALAXY_ACCENT)
+    embed.set_footer(text="Copy the code in the box to use it in any message")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="color", aliases=["colour"])
+async def color_cmd(ctx, hex_code: str):
+    """Preview a colour. +color #6f42c1"""
+    match = re.fullmatch(r"#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})", hex_code.strip())
+    if not match:
+        return await ctx.send("Give me a hex colour, like `#6f42c1` or `#fff`.")
+    digits = match.group(1)
+    if len(digits) == 3:
+        digits = "".join(ch * 2 for ch in digits)
+    value = int(digits, 16)
+    r, g, b = (value >> 16) & 255, (value >> 8) & 255, value & 255
+    embed = discord.Embed(
+        title=f"#{digits.upper()}",
+        description=f"**RGB** `{r}, {g}, {b}`\n**Decimal** `{value}`",
+        color=discord.Color(value),
+    )
+    embed.set_footer(text="GALAXY  ·  COMMUNITY")
+    await ctx.send(embed=embed)
+
+
+
+
+# #############################################################################
+# APPLICATIONS SYSTEM — staff & helper panels (slash-command only, no auto-post)
+#
+#  /apppanel type:staff|helper   Perm 5+ posts the panel into the apps channel
+#  Apply button → modal → submission embed with Accept / Deny
+#  Accept:
+#    staff  → Trial Moderator
+#    helper → Helper
+# #############################################################################
+
+APP_PANEL_CHANNEL_ID = 1560359411632050237
+STAFF_TEAM_ROLE_ID = 1549922770320629903          # ping on new applications
+HELPER_ROLE_ID = 1576731491554037830
+# Trial Moderator already defined in ROLE_IDS["trial_moderator"]
+
+db.execute("""CREATE TABLE IF NOT EXISTS applications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    app_type TEXT NOT NULL,
+    answers TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    reviewer_id INTEGER,
+    message_id INTEGER,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    reviewed_at TEXT
+)""")
+db.execute("CREATE INDEX IF NOT EXISTS idx_apps_user ON applications(guild_id, user_id, app_type, status)")
+db.commit()
+
+
+def _app_can_review(member):
+    """Perm 5+, special users, owner, or Administrator may accept/deny."""
+    if member is None:
+        return False
+    return (
+        getattr(member, "id", None) in SPECIAL_USERS
+        or getattr(member, "id", None) == getattr(member.guild, "owner_id", None)
+        or getattr(member, "guild_permissions", None) and member.guild_permissions.administrator
+        or has_staff_rank(member, 5)
+    )
+
+
+def _app_can_post_panel(member):
+    return _app_can_review(member)
+
+
+def build_staff_app_panel_embed():
+    embed = discord.Embed(
+        title="GALAXY  /  STAFF APPLICATIONS",
+        description=(
+            "Thank you for your interest in joining the **Steal A Galacticrot** staff team.\n\n"
+            "Staff are responsible for maintaining order, enforcing server guidelines, "
+            "and setting an example for the community. This is a position of trust — "
+            "please only apply if you are prepared to take that responsibility seriously.\n\n"
+            "**Requirements**\n"
+            "• Active member of the community\n"
+            "• Clear understanding of server rules and Discord Terms of Service\n"
+            "• Mature, patient, and fair judgment under pressure\n"
+            "• Reliable availability for moderation duties\n\n"
+            "**What happens next**\n"
+            "Press **Apply** below, complete the short form, and wait for a review. "
+            "Accepted applicants receive the **Trial Moderator** role and begin under supervision.\n\n"
+            "Incomplete, low-effort, or dishonest applications will be declined without further notice."
+        ),
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text="GALAXY  ·  STAFF APPLICATIONS  ·  Steal A Galacticrot")
+    return embed
+
+
+def build_helper_app_panel_embed():
+    embed = discord.Embed(
+        title="GALAXY  /  HELPER APPLICATIONS",
+        description=(
+            "Helpers support the community without full moderation authority.\n\n"
+            "As a Helper you will:\n"
+            "• Welcome and guide new members\n"
+            "• Answer common questions and direct people to the right channels\n"
+            "• Report rule breaks to staff when you see them\n"
+            "• Assist with events and community activity when needed\n\n"
+            "Helpers do **not** issue warnings, timeouts, kicks, or bans. "
+            "That remains staff responsibility.\n\n"
+            "**Requirements**\n"
+            "• Friendly, patient, and approachable\n"
+            "• Good knowledge of the server layout and rules\n"
+            "• Consistent presence in the community\n\n"
+            "Press **Apply** to submit your application. "
+            "Accepted applicants are given the **Helper** role automatically."
+        ),
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text="GALAXY  ·  HELPER APPLICATIONS  ·  Steal A Galacticrot")
+    return embed
+
+
+class StaffApplicationModal(discord.ui.Modal, title="Staff Application"):
+    experience = discord.ui.TextInput(
+        label="Previous moderation / staff experience",
+        style=discord.TextStyle.paragraph,
+        placeholder="Servers, roles held, what you learned…",
+        required=True,
+        max_length=800,
+    )
+    why = discord.ui.TextInput(
+        label="Why do you want to join staff?",
+        style=discord.TextStyle.paragraph,
+        placeholder="What motivates you to moderate here?",
+        required=True,
+        max_length=800,
+    )
+    scenario = discord.ui.TextInput(
+        label="How would you handle a heated argument in chat?",
+        style=discord.TextStyle.paragraph,
+        placeholder="Describe your approach step by step.",
+        required=True,
+        max_length=800,
+    )
+    availability = discord.ui.TextInput(
+        label="Typical availability (timezone + hours)",
+        style=discord.TextStyle.short,
+        placeholder="e.g. EST, evenings and weekends",
+        required=True,
+        max_length=120,
+    )
+    extra = discord.ui.TextInput(
+        label="Anything else we should know?",
+        style=discord.TextStyle.paragraph,
+        placeholder="Optional",
+        required=False,
+        max_length=500,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await _submit_application(
+            interaction,
+            app_type="staff",
+            answers={
+                "Experience": str(self.experience.value).strip(),
+                "Why staff": str(self.why.value).strip(),
+                "Scenario": str(self.scenario.value).strip(),
+                "Availability": str(self.availability.value).strip(),
+                "Additional notes": str(self.extra.value or "").strip() or "—",
+            },
+        )
+
+
+class HelperApplicationModal(discord.ui.Modal, title="Helper Application"):
+    why = discord.ui.TextInput(
+        label="Why do you want to be a Helper?",
+        style=discord.TextStyle.paragraph,
+        placeholder="What draws you to helping the community?",
+        required=True,
+        max_length=800,
+    )
+    strengths = discord.ui.TextInput(
+        label="What makes you a good fit?",
+        style=discord.TextStyle.paragraph,
+        placeholder="Communication, patience, knowledge of the server…",
+        required=True,
+        max_length=800,
+    )
+    activity = discord.ui.TextInput(
+        label="How active are you here?",
+        style=discord.TextStyle.short,
+        placeholder="e.g. daily, several times a week",
+        required=True,
+        max_length=120,
+    )
+    extra = discord.ui.TextInput(
+        label="Anything else?",
+        style=discord.TextStyle.paragraph,
+        placeholder="Optional",
+        required=False,
+        max_length=500,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await _submit_application(
+            interaction,
+            app_type="helper",
+            answers={
+                "Why Helper": str(self.why.value).strip(),
+                "Strengths": str(self.strengths.value).strip(),
+                "Activity": str(self.activity.value).strip(),
+                "Additional notes": str(self.extra.value or "").strip() or "—",
+            },
+        )
+
+
+async def _open_application_modal(interaction: discord.Interaction, app_type: str):
+    if app_type not in ("staff", "helper"):
+        return await interaction.response.send_message("This panel is misconfigured.", ephemeral=True)
+    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message(
+            "Applications must be submitted inside the server.", ephemeral=True
+        )
+
+    existing = db.execute(
+        "SELECT id FROM applications WHERE guild_id=? AND user_id=? AND app_type=? AND status='pending'",
+        (interaction.guild.id, interaction.user.id, app_type),
+    ).fetchone()
+    if existing:
+        return await interaction.response.send_message(
+            "You already have a pending application of this type. Please wait for a decision.",
+            ephemeral=True,
+        )
+
+    role_id = ROLE_IDS["trial_moderator"] if app_type == "staff" else HELPER_ROLE_ID
+    if any(r.id == role_id for r in interaction.user.roles):
+        label = "Trial Moderator" if app_type == "staff" else "Helper"
+        return await interaction.response.send_message(
+            f"You already have the **{label}** role.",
+            ephemeral=True,
+        )
+
+    modal = StaffApplicationModal() if app_type == "staff" else HelperApplicationModal()
+    await interaction.response.send_modal(modal)
+
+
+class StaffAppPanelView(discord.ui.View):
+    """Persistent Apply button for the staff applications panel."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Apply", emoji="📝", style=discord.ButtonStyle.primary,
+        custom_id="galaxy_app:apply:staff",
+    )
+    async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _open_application_modal(interaction, "staff")
+
+
+class HelperAppPanelView(discord.ui.View):
+    """Persistent Apply button for the helper applications panel."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Apply", emoji="📝", style=discord.ButtonStyle.primary,
+        custom_id="galaxy_app:apply:helper",
+    )
+    async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _open_application_modal(interaction, "helper")
+
+
+class ApplicationReviewView(discord.ui.View):
+    """Accept / Deny under each submitted application. Persistent."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _load(self, interaction: discord.Interaction):
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Server only.", ephemeral=True)
+            return None
+        if not _app_can_review(interaction.user):
+            await interaction.response.send_message(
+                "Only senior staff (Perm 5+) can review applications.",
+                ephemeral=True,
+            )
+            return None
+        row = db.execute(
+            "SELECT id, user_id, app_type, status FROM applications "
+            "WHERE guild_id=? AND message_id=?",
+            (interaction.guild.id, interaction.message.id),
+        ).fetchone()
+        if row is None:
+            await interaction.response.send_message("This application record was not found.", ephemeral=True)
+            return None
+        app_id, user_id, app_type, status = row
+        if status != "pending":
+            await interaction.response.send_message(
+                f"This application has already been **{status}**.",
+                ephemeral=True,
+            )
+            return None
+        return {"id": int(app_id), "user_id": int(user_id), "app_type": app_type}
+
+    @discord.ui.button(label="Accept", emoji="✅", style=discord.ButtonStyle.success, custom_id="galaxy_app:accept")
+    async def accept_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = await self._load(interaction)
+        if data is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        member = guild.get_member(data["user_id"])
+        if member is None:
+            try:
+                member = await guild.fetch_member(data["user_id"])
+            except (discord.NotFound, discord.HTTPException):
+                member = None
+
+        role_id = ROLE_IDS["trial_moderator"] if data["app_type"] == "staff" else HELPER_ROLE_ID
+        role = guild.get_role(role_id)
+        role_label = "Trial Moderator" if data["app_type"] == "staff" else "Helper"
+        role_ok = False
+        role_error = None
+        if member is None:
+            role_error = "Member is no longer in the server — role could not be assigned."
+        elif role is None:
+            role_error = f"Role ID `{role_id}` is missing from the server."
+        else:
+            try:
+                await member.add_roles(role, reason=f"Application accepted by {interaction.user}")
+                role_ok = True
+            except discord.Forbidden:
+                role_error = "I lack permission or hierarchy to assign that role."
+            except discord.HTTPException:
+                role_error = "Discord rejected the role assignment."
+
+        db.execute(
+            "UPDATE applications SET status='accepted', reviewer_id=?, reviewed_at=CURRENT_TIMESTAMP "
+            "WHERE id=?",
+            (interaction.user.id, data["id"]),
+        )
+        db.commit()
+
+        # Update the application embed
+        try:
+            embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed()
+            embed.color = SUCCESS_COLOR
+            embed.add_field(
+                name="Decision",
+                value=(
+                    f"**Accepted** by {interaction.user.mention}\n"
+                    f"Role: **{role_label}** · "
+                    + ("assigned successfully." if role_ok else f"not assigned — {role_error}")
+                ),
+                inline=False,
+            )
+            embed.set_footer(text=f"GALAXY  ·  APPLICATION #{data['id']}  ·  ACCEPTED")
+            await interaction.message.edit(embed=embed, view=None)
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not edit accepted application message")
+
+        # Notify the applicant
+        if member is not None:
+            try:
+                note = (
+                    f"Your **{data['app_type']}** application has been **accepted**.\n"
+                    f"You have been given the **{role_label}** role."
+                    if role_ok else
+                    f"Your **{data['app_type']}** application has been **accepted**.\n"
+                    f"Please contact staff — the **{role_label}** role could not be assigned automatically."
+                )
+                await member.send(embed=build_galaxy_embed(
+                    note,
+                    title="GALAXY  /  APPLICATION ACCEPTED",
+                    color=SUCCESS_COLOR,
+                    footer="GALAXY  ·  APPLICATIONS",
+                ))
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+        await interaction.followup.send(
+            f"Accepted application **#{data['id']}**."
+            + (" Role assigned." if role_ok else f" Role issue: {role_error}"),
+            ephemeral=True,
+        )
+        asyncio.create_task(send_mod_log(
+            guild,
+            f"✅ **Application accepted**\n"
+            f"Type: {data['app_type']}\n"
+            f"Applicant: <@{data['user_id']}> (`{data['user_id']}`)\n"
+            f"Reviewer: {interaction.user} (`{interaction.user.id}`)\n"
+            f"Role: {role_label} · {'OK' if role_ok else role_error}",
+        ))
+
+    @discord.ui.button(label="Deny", emoji="✖️", style=discord.ButtonStyle.danger, custom_id="galaxy_app:deny")
+    async def deny_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = await self._load(interaction)
+        if data is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+
+        db.execute(
+            "UPDATE applications SET status='denied', reviewer_id=?, reviewed_at=CURRENT_TIMESTAMP "
+            "WHERE id=?",
+            (interaction.user.id, data["id"]),
+        )
+        db.commit()
+
+        try:
+            embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed()
+            embed.color = ERROR_COLOR
+            embed.add_field(
+                name="Decision",
+                value=f"**Denied** by {interaction.user.mention}",
+                inline=False,
+            )
+            embed.set_footer(text=f"GALAXY  ·  APPLICATION #{data['id']}  ·  DENIED")
+            await interaction.message.edit(embed=embed, view=None)
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not edit denied application message")
+
+        member = guild.get_member(data["user_id"])
+        if member is not None:
+            try:
+                await member.send(embed=build_galaxy_embed(
+                    f"Your **{data['app_type']}** application was **not accepted** at this time.\n"
+                    "You may apply again in the future if requirements change or your situation improves.",
+                    title="GALAXY  /  APPLICATION DENIED",
+                    color=ERROR_COLOR,
+                    footer="GALAXY  ·  APPLICATIONS",
+                ))
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+
+        await interaction.followup.send(f"Denied application **#{data['id']}**.", ephemeral=True)
+        asyncio.create_task(send_mod_log(
+            guild,
+            f"✖️ **Application denied**\n"
+            f"Type: {data['app_type']}\n"
+            f"Applicant: <@{data['user_id']}> (`{data['user_id']}`)\n"
+            f"Reviewer: {interaction.user} (`{interaction.user.id}`)",
+        ))
+
+
+async def _submit_application(interaction: discord.Interaction, *, app_type: str, answers: dict):
+    guild = interaction.guild
+    if guild is None or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message("Applications must be submitted inside the server.", ephemeral=True)
+
+    channel = await fetch_guild_text_channel(guild, APP_PANEL_CHANNEL_ID)
+    if channel is None or not hasattr(channel, "send"):
+        return await interaction.response.send_message(
+            "The applications channel is unavailable. Please contact staff.",
+            ephemeral=True,
+        )
+
+    answers_json = json.dumps(answers, ensure_ascii=False)
+    cursor = db.execute(
+        "INSERT INTO applications(guild_id, user_id, app_type, answers, status) VALUES(?,?,?,?, 'pending')",
+        (guild.id, interaction.user.id, app_type, answers_json),
+    )
+    db.commit()
+    app_id = cursor.lastrowid
+
+    title = "STAFF APPLICATION" if app_type == "staff" else "HELPER APPLICATION"
+    embed = discord.Embed(
+        title=f"GALAXY  /  {title}",
+        description=f"Submitted by {interaction.user.mention} (`{interaction.user.id}`)",
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_thumbnail(url=interaction.user.display_avatar.url)
+    for name, value in answers.items():
+        embed.add_field(
+            name=name,
+            value=discord.utils.escape_mentions(value)[:1024] or "—",
+            inline=False,
+        )
+    embed.set_footer(text=f"GALAXY  ·  APPLICATION #{app_id}  ·  PENDING REVIEW")
+
+    ping = f"<@&{STAFF_TEAM_ROLE_ID}>"
+    allowed = discord.AllowedMentions(roles=[discord.Object(id=STAFF_TEAM_ROLE_ID)])
+    try:
+        msg = await channel.send(
+            content=f"{ping} — new **{app_type}** application from {interaction.user.mention}",
+            embed=embed,
+            view=ApplicationReviewView(),
+            allowed_mentions=allowed,
+        )
+    except (discord.Forbidden, discord.HTTPException):
+        logger.exception("Failed to post application #%s", app_id)
+        db.execute("DELETE FROM applications WHERE id=?", (app_id,))
+        db.commit()
+        return await interaction.response.send_message(
+            "Your answers were saved but the bot could not post them to the review channel. Please tell staff.",
+            ephemeral=True,
+        )
+
+    db.execute("UPDATE applications SET message_id=? WHERE id=?", (msg.id, app_id))
+    db.commit()
+
+    await interaction.response.send_message(
+        f"Your **{app_type}** application has been submitted for review. You will be notified of the decision.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(
+    name="apppanel",
+    description="Post the staff or helper application panel into the applications channel.",
+)
+@discord.app_commands.guild_only()
+@discord.app_commands.describe(app_type="Which application panel to post")
+@discord.app_commands.choices(app_type=[
+    discord.app_commands.Choice(name="Staff applications", value="staff"),
+    discord.app_commands.Choice(name="Helper applications", value="helper"),
+])
+async def apppanel_slash(interaction: discord.Interaction, app_type: discord.app_commands.Choice[str]):
+    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message(
+            "This command can only be used inside the server.", ephemeral=True
+        )
+    if not _app_can_post_panel(interaction.user):
+        return await interaction.response.send_message(
+            "Only senior staff (Perm 5+) can post application panels.",
+            ephemeral=True,
+        )
+
+    kind = app_type.value
+    channel = await fetch_guild_text_channel(interaction.guild, APP_PANEL_CHANNEL_ID)
+    if channel is None or not hasattr(channel, "send"):
+        return await interaction.response.send_message(
+            "Applications channel is missing or inaccessible.", ephemeral=True
+        )
+    me_perms = channel.permissions_for(interaction.guild.me)
+    if not (me_perms.view_channel and me_perms.send_messages and me_perms.embed_links):
+        return await interaction.response.send_message(
+            "I need View Channel, Send Messages, and Embed Links in the applications channel.",
+            ephemeral=True,
+        )
+
+    if kind == "staff":
+        embed = build_staff_app_panel_embed()
+        view = StaffAppPanelView()
+    else:
+        embed = build_helper_app_panel_embed()
+        view = HelperAppPanelView()
+
+    try:
+        await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException):
+        logger.exception("Failed to post %s application panel", kind)
+        return await interaction.response.send_message(
+            "Discord blocked posting the panel. Check my permissions.", ephemeral=True
+        )
+
+    await interaction.response.send_message(
+        f"**{kind.title()}** application panel posted in <#{APP_PANEL_CHANNEL_ID}>.",
+        ephemeral=True,
+    )
+    asyncio.create_task(send_mod_log(
+        interaction.guild,
+        f"📋 **Application panel posted**\n"
+        f"Type: {kind}\n"
+        f"By: {interaction.user} (`{interaction.user.id}`)\n"
+        f"Channel: <#{APP_PANEL_CHANNEL_ID}>",
+    ))
+
+
+async def _applications_on_ready():
+    if getattr(bot, "_app_views_added", False):
+        return
+    bot.add_view(StaffAppPanelView())
+    bot.add_view(HelperAppPanelView())
+    bot.add_view(ApplicationReviewView())
+    bot._app_views_added = True
+    logger.info("Application panel views registered (persistent).")
+
+
+bot.add_listener(_applications_on_ready, "on_ready")
+
 
 
 if not TOKEN:
