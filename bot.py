@@ -8763,6 +8763,329 @@ async def sync_partnership_panel():
             logger.exception("Partnership panel sync failed in guild %s", guild.id)
 
 
+# #############################################################################
+# PART 6: AUTO PROMOTIONS / DEMOTIONS
+# A Co-Owner+ posts a message like:
+#
+#   PROMOTIONS
+#   Aerox --> @Assistant Staff Manager
+#   Crispy --> @Head Admin
+#   DEMOTIONS
+#   brant --> @Trial Moderator
+#   Astral --> off staff team
+#
+# in PROMOTION_CHANNEL_ID and the bot handles the roles automatically:
+#   - finds each person (mention, ID, or name among members of the Staff Team role)
+#   - gives them the role after the arrow
+#   - takes away their old staff-ladder role(s)
+#   - "off staff team" (or removed/fired/etc.) takes ALL their ladder roles + Staff Team
+# The same thing works manually: reply to the post (or give its message ID/link)
+# with  +staffupdate   (aliases: +promote, +promotions)
+# #############################################################################
+PROMOTION_CHANNEL_ID = 1549958840198365254
+STAFF_TEAM_ROLE_ID = 1549922770320629903   # people are searched among holders of this role
+
+# Staff ladder, lowest -> highest. Only these roles can be given/taken by this system.
+# Reorder or add roles here if your ladder differs.
+PROMOTION_LADDER = tuple(ROLE_IDS[k] for k in (
+    "trial_moderator", "moderator", "senior_moderator", "head_moderator",
+    "admin", "junior_admin", "senior_admin", "head_admin",
+    "assistant_staff_manager", "staff_manager", "server_manager", "manager",
+    "assistant_head_manager", "head_manager", "trial_director", "head_director",
+))
+STAFF_UPDATE_ROLE_IDS = set(RESET_COINS_ROLE_IDS)   # Co-Owner and above only
+STAFF_REMOVE_KEYWORDS = (
+    "off staff", "off the staff", "removed", "remove", "fired", "terminated",
+    "resign", "left staff", "no longer staff", "none",
+)
+STAFF_ARROW_RE = re.compile(r"\s*(?:-+>|=+>|[—–]+>|→|➜|➡️?)\s*")
+
+db.execute("""CREATE TABLE IF NOT EXISTS staff_updates_done (
+    guild_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, message_id)
+)""")
+db.commit()
+
+
+def can_run_staff_updates(member):
+    return bool(
+        member is not None
+        and (
+            member.id in SPECIAL_USERS
+            or member.id == getattr(member.guild, "owner_id", None)
+            or member_role_ids(member) & STAFF_UPDATE_ROLE_IDS
+        )
+    )
+
+
+def _norm_name(text):
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", "", str(text or ""))).strip().casefold()
+
+
+def _message_plain_text(message):
+    parts = [message.content or ""]
+    for emb in message.embeds:
+        if emb.title:
+            parts.append(emb.title)
+        if emb.description:
+            parts.append(emb.description)
+        for field in emb.fields:
+            parts.append(f"{field.name}\n{field.value}")
+    return "\n".join(parts)
+
+
+def parse_staff_update_text(text):
+    """Return [{'section','who','target','line'}] for every 'name --> role' line."""
+    entries, section = [], None
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        has_arrow = bool(STAFF_ARROW_RE.search(line))
+        low = line.casefold()
+        if not has_arrow:
+            if "promotion" in low:
+                section = "promotion"
+            elif "demotion" in low:
+                section = "demotion"
+            continue
+        left, right = STAFF_ARROW_RE.split(line, maxsplit=1)
+        left = re.sub(r"^[\s>*\-•·#~`]+", "", left).strip(" *~`")
+        right = right.strip()
+        if left and right:
+            entries.append({"section": section, "who": left, "target": right, "line": line})
+    return entries
+
+
+async def _resolve_staff_member(guild, who):
+    """Find the member for a mention / ID / name (names are searched among Staff Team holders)."""
+    found = re.search(r"<@!?(\d{15,22})>", who) or re.fullmatch(r"(\d{15,22})", who.strip())
+    if found:
+        uid = int(found.group(1))
+        member = guild.get_member(uid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(uid)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                member = None
+        return member, (None if member else "that user isn't in the server")
+
+    staff_role = guild.get_role(STAFF_TEAM_ROLE_ID)
+    pool = list(staff_role.members) if staff_role else []
+    if not pool:
+        return None, "I can't see anyone with the Staff Team role (is the role ID right?)"
+    wanted = _norm_name(who)
+    if not wanted:
+        return None, "no name given"
+
+    def names(m):
+        return {_norm_name(x) for x in (m.display_name, m.name, getattr(m, "global_name", None)) if x}
+
+    for matcher in (
+        lambda n: wanted == n,
+        lambda n: n.startswith(wanted),
+        lambda n: wanted in n,
+    ):
+        hits = [m for m in pool if any(matcher(n) for n in names(m))]
+        if len(hits) == 1:
+            return hits[0], None
+        if len(hits) > 1:
+            return None, "more than one staff member matches that name (use a mention or ID)"
+    return None, "no Staff Team member found with that name"
+
+
+def _resolve_target_roles(guild, target_text):
+    """Return (roles, remove_all, error) for the text after the arrow."""
+    roles = []
+    for rid in re.findall(r"<@&(\d{15,22})>", target_text):
+        role = guild.get_role(int(rid))
+        if role:
+            roles.append(role)
+    if roles:
+        return roles, False, None
+    low = target_text.casefold()
+    if any(k in low for k in STAFF_REMOVE_KEYWORDS):
+        return [], True, None
+    cleaned = _norm_name(target_text)
+    for rid in PROMOTION_LADDER:
+        role = guild.get_role(rid)
+        if role and _norm_name(role.name) == cleaned:
+            return [role], False, None
+    return [], False, "I couldn't tell which role that is (ping the role after the arrow)"
+
+
+async def _apply_staff_change(guild, member, new_role, remove_all):
+    """Give new_role (if any), then take away old ladder roles. Returns (ok, detail)."""
+    me = guild.me
+    if me is None:
+        return False, "I couldn't resolve my own member"
+    if not me.guild_permissions.manage_roles:
+        return False, "I need the **Manage Roles** permission"
+
+    ladder = [r for r in (guild.get_role(rid) for rid in PROMOTION_LADDER) if r]
+    staff_role = guild.get_role(STAFF_TEAM_ROLE_ID)
+
+    if new_role is not None:
+        if new_role.id not in PROMOTION_LADDER:
+            return False, f"{new_role.mention} isn't a role this system can hand out"
+        if new_role.managed or new_role >= me.top_role:
+            return False, f"my bot role must be **above** {new_role.mention} to give it"
+
+    to_remove = [r for r in ladder if r in member.roles and r != new_role]
+    if remove_all and staff_role is not None and staff_role in member.roles:
+        to_remove.append(staff_role)
+    removable = [r for r in to_remove if not r.managed and r < me.top_role]
+    skipped = [r for r in to_remove if r not in removable]
+
+    reason = "Staff promotion/demotion (auto)"
+    try:
+        # Give the new role first so nobody is ever left with no staff role mid-change.
+        if new_role is not None and new_role not in member.roles:
+            await member.add_roles(new_role, reason=reason)
+        if removable:
+            await member.remove_roles(*removable, reason=reason)
+    except discord.Forbidden:
+        return False, "Discord blocked the role change (check my role is above theirs)"
+    except discord.HTTPException:
+        logger.exception("Staff role change failed for %s", member.id)
+        return False, "Discord couldn't complete the role change"
+
+    parts = []
+    if new_role is not None:
+        parts.append(f"gave {new_role.mention}")
+    if removable:
+        parts.append("removed " + ", ".join(r.mention for r in removable))
+    if not parts:
+        parts.append("nothing to change")
+    detail = "; ".join(parts)
+    if skipped:
+        detail += " (couldn't remove " + ", ".join(r.mention for r in skipped) + " — my role is too low)"
+    return True, detail
+
+
+async def process_staff_update_message(message, *, announce=True):
+    """Run every 'name --> role' line in a message. Returns number of lines handled, or None if already done."""
+    guild = message.guild
+    entries = parse_staff_update_text(_message_plain_text(message))
+    if not entries:
+        return 0
+    claim = db.execute(
+        "INSERT OR IGNORE INTO staff_updates_done(guild_id, message_id) VALUES(?,?)",
+        (guild.id, message.id),
+    )
+    db.commit()
+    if claim.rowcount == 0:
+        return None
+
+    lines, ok_count = [], 0
+    for entry in entries:
+        who = entry["who"]
+        shown = discord.utils.escape_markdown(discord.utils.escape_mentions(who))[:60]
+        member, err = await _resolve_staff_member(guild, who)
+        if member is None:
+            lines.append(f"⚠️ **{shown}** — {err}")
+            continue
+        roles, remove_all, role_err = _resolve_target_roles(guild, entry["target"])
+        if role_err:
+            lines.append(f"⚠️ {member.mention} — {role_err}")
+            continue
+        if len(roles) > 1:
+            lines.append(f"⚠️ {member.mention} — more than one role was pinged; use one role per line")
+            continue
+        new_role = roles[0] if roles else None
+        ok, detail = await _apply_staff_change(guild, member, new_role, remove_all)
+        if ok:
+            ok_count += 1
+            tag = "off staff team" if remove_all else ("promotion" if entry["section"] == "promotion" else
+                                                       "demotion" if entry["section"] == "demotion" else "update")
+            lines.append(f"✅ {member.mention} — {tag}: {detail}")
+        else:
+            lines.append(f"⚠️ {member.mention} — {detail}")
+
+    if announce:
+        embed = build_galaxy_embed(
+            "\n".join(lines)[:3900],
+            title="GALAXY  /  STAFF UPDATE",
+            color=SUCCESS_COLOR if ok_count == len(entries) else WARN_COLOR,
+            footer=f"GALAXY  ·  {ok_count}/{len(entries)} applied",
+        )
+        try:
+            await message.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not post staff update summary")
+    asyncio.create_task(send_mod_log(
+        guild,
+        f"🎖️ **Staff promotions/demotions processed**\nMessage: {message.jump_url}\n"
+        f"Applied: **{ok_count}/{len(entries)}**\n" + "\n".join(lines)[:1500],
+    ))
+    return len(entries)
+
+
+async def _staff_update_listener(message):
+    """Auto-detect promotion/demotion posts in the configured channel (Co-Owner+ posters only)."""
+    if message.guild is None or message.author.bot:
+        return
+    if message.channel.id != PROMOTION_CHANNEL_ID:
+        return
+    if (message.content or "").startswith(PREFIX):
+        return
+    member = message.guild.get_member(message.author.id)
+    if not can_run_staff_updates(member):
+        return
+    try:
+        await process_staff_update_message(message)
+    except Exception:
+        logger.exception("Automatic staff update failed for message %s", message.id)
+
+
+bot.add_listener(_staff_update_listener, "on_message")
+
+
+def require_staff_update_access():
+    async def predicate(ctx):
+        return ctx.guild is not None and can_run_staff_updates(ctx.author)
+    return commands.check(predicate)
+
+
+@bot.command(name="staffupdate", aliases=["promote", "promotions", "demotions", "staffchanges"])
+@commands.guild_only()
+@require_staff_update_access()
+async def staffupdate_cmd(ctx, message_ref: str = None):
+    """Co-Owner+: apply a promotions/demotions post. Reply to it, or give its message ID/link."""
+    target = None
+    try:
+        if ctx.message.reference and ctx.message.reference.message_id:
+            target = await ctx.channel.fetch_message(ctx.message.reference.message_id)
+        elif message_ref:
+            found = re.findall(r"\d{15,22}", message_ref)
+            if found:
+                msg_id = int(found[-1])
+                for channel in (ctx.channel, await fetch_guild_text_channel(ctx.guild, PROMOTION_CHANNEL_ID)):
+                    if channel is None:
+                        continue
+                    try:
+                        target = await channel.fetch_message(msg_id)
+                        break
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        continue
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        target = None
+    if target is None:
+        return await ctx.send(
+            f"Reply to the promotions post with `{PREFIX}staffupdate`, "
+            f"or use `{PREFIX}staffupdate <message id or link>`."
+        )
+    result = await process_staff_update_message(target)
+    if result is None:
+        return await ctx.send("That post was already processed, so I didn't change any roles again.")
+    if result == 0:
+        return await ctx.send(
+            "I couldn't find any `name --> @role` lines in that message."
+        )
+
+
 if not TOKEN:
     raise SystemExit("Galaxy Bot cannot start: DISCORD_TOKEN is missing. Add DISCORD_TOKEN=your_bot_token to the host environment or .env file, then restart.")
 
