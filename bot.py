@@ -61,6 +61,9 @@ GIVEAWAY_PING_ROLE_ID = 1549926161054695514
 STAFF_APP_CHANNEL_ID = 1560306013238857728
 STAFF_APP_BOT_USER_ID = 853327905357561948
 STAFF_APP_PING_ROLE_ID = 1568324149791694878
+# Staff guidelines panel — posts/edits one message in the guidelines channel.
+STAFF_GUIDELINES_CHANNEL_ID = 1549959014786269244
+STAFF_GUIDELINES_PING_ROLE_ID = 1549922770320629903
 MAX_SQLITE_INT = (1 << 63) - 1
 JOIN_WINDOW_SECONDS = int(os.getenv("JOIN_WINDOW_SECONDS", "20"))
 JOIN_BURST_LIMIT = int(os.getenv("JOIN_BURST_LIMIT", "6"))
@@ -634,6 +637,10 @@ try:
     db.execute("ALTER TABLE galaxy_meta ADD COLUMN leaderboard_message_id INTEGER")
 except sqlite3.OperationalError:
     pass  # column already exists on older DBs
+try:
+    db.execute("ALTER TABLE galaxy_meta ADD COLUMN staff_guidelines_message_id INTEGER")
+except sqlite3.OperationalError:
+    pass
 db.commit()
 
 db.execute("""CREATE TABLE IF NOT EXISTS riddle_history (
@@ -2013,6 +2020,15 @@ async def on_ready():
             else:
                 logger.info("Logging channel ready: #%s (%s) in %s",
                             getattr(log_channel, "name", "unknown"), log_channel_id, guild.name)
+    # Staff guidelines panel: post once, then edit in place on later startups.
+    if not getattr(bot, "_staff_guidelines_synced", False):
+        bot._staff_guidelines_synced = True
+        for guild in bot.guilds:
+            try:
+                await ensure_staff_guidelines_panel(guild)
+            except Exception:
+                logger.exception("Staff guidelines auto-post failed for guild %s", guild.id)
+
     if not getattr(bot, "galaxy_game_task", None) or bot.galaxy_game_task.done():
         bot.galaxy_game_task = asyncio.create_task(galaxy_game_scheduler())
     if not getattr(bot, "galaxy_leaderboard_task", None) or bot.galaxy_leaderboard_task.done():
@@ -11175,6 +11191,188 @@ async def bllist_cmd(ctx):
 
 
 # -------------------------------- ANNOUNCE ----------------------------------
+
+# --------------------------- STAFF GUIDELINES PANEL ------------------------
+def build_staff_guidelines_embed():
+    """Formal staff guidelines panel for #staff-guidelines."""
+    embed = discord.Embed(
+        title="GALAXY  /  STAFF GUIDELINES",
+        description=(
+            "Read this guide carefully before moderating.\n"
+            "All staff are expected to follow these standards."
+        ),
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(
+        name="Warnings",
+        value=(
+            "Issue a warning for:\n"
+            "• Spamming — first offense\n"
+            "• Harassment or bullying — first offense\n"
+            "• Channel misuse\n"
+            "• Self-promotion (including advertising in DMs to members of this server)\n"
+            "• Starting drama — first offense\n"
+            "• Bringing up old drama — second offense\n\n"
+            f"**Escalation:** **4 warnings = ban.**"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Mutes / Timeouts",
+        value=(
+            "Use a mute or timeout for:\n"
+            "• Spamming or flooding — second offense\n"
+            "• Harassment or bullying — second offense\n"
+            "• Starting drama after being told to stop — second offense"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Bans",
+        value=(
+            "Ban only for valid, serious violations:\n"
+            "• NSFW content\n"
+            "• Homophobic content\n"
+            "• Racism or hate speech\n"
+            "• Being underage in violation of Discord’s Terms of Service "
+            "(under 13 — do **not** ban solely for age if the member is 13 or older)"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Commands",
+        value=(
+            f"Use **SAG Moderation Bot** with the `{PREFIX}` prefix for all moderation:\n"
+            f"`{PREFIX}warn <user> <reason>`\n"
+            f"`{PREFIX}tempmute` / `{PREFIX}timeout <user> <duration> <reason>`\n"
+            f"`{PREFIX}kick <user> <reason>`\n"
+            f"`{PREFIX}ban <user> <reason>`\n\n"
+            "Always use the correct command for the action you intend."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Staff expectations",
+        value=(
+            "• After every moderation action, take a screenshot and send it to **Brawlka** or **Rgx** first.\n"
+            "• Only ban members for a valid reason.\n"
+            "• If you are unsure, ask another moderator before acting.\n"
+            "• Do **not** ping Brawlka or Rgx unless the situation is urgent.\n"
+            "• SAG Moderation Bot is the required moderation tool until further notice."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Acknowledgement",
+        value=(
+            "React with ✅ once you have read and understood this guide.\n"
+            "Staff will be notified if these guidelines change."
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="GALAXY  ·  STAFF GUIDELINES  ·  Steal A Galacticrot")
+    return embed
+
+
+def _get_staff_guidelines_message_id(guild_id):
+    row = db.execute(
+        "SELECT staff_guidelines_message_id FROM galaxy_meta WHERE guild_id=?",
+        (guild_id,),
+    ).fetchone()
+    return int(row[0]) if row and row[0] else None
+
+
+def _set_staff_guidelines_message_id(guild_id, message_id):
+    db.execute(
+        "INSERT INTO galaxy_meta(guild_id, staff_guidelines_message_id) VALUES(?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET staff_guidelines_message_id=excluded.staff_guidelines_message_id",
+        (guild_id, int(message_id)),
+    )
+    db.commit()
+
+
+async def ensure_staff_guidelines_panel(guild, *, force_ping=False):
+    """Post the staff guidelines panel once, or edit the existing message in place.
+
+    - First time (no stored message): send with role ping + ✅ reaction, save message id.
+    - Later startups / updates: edit the same message only (no new post, no re-ping)
+      unless force_ping=True.
+    """
+    if guild is None:
+        return None
+    channel = await fetch_guild_text_channel(guild, STAFF_GUIDELINES_CHANNEL_ID)
+    if channel is None or not hasattr(channel, "send"):
+        logger.warning(
+            "Staff guidelines channel %s unavailable in guild %s",
+            STAFF_GUIDELINES_CHANNEL_ID, getattr(guild, "id", "?"),
+        )
+        return None
+    me_perms = channel.permissions_for(guild.me)
+    if not (me_perms.view_channel and me_perms.send_messages and me_perms.embed_links):
+        logger.warning(
+            "Missing permissions to post staff guidelines in #%s (%s)",
+            getattr(channel, "name", "?"), channel.id,
+        )
+        return None
+
+    embed = build_staff_guidelines_embed()
+    existing_id = _get_staff_guidelines_message_id(guild.id)
+
+    if existing_id and not force_ping:
+        try:
+            msg = await channel.fetch_message(existing_id)
+            await msg.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            logger.info("Staff guidelines panel updated in place (message %s)", existing_id)
+            return msg
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            logger.info("Stored staff guidelines message %s missing; will post a new one", existing_id)
+
+    ping = f"<@&{STAFF_GUIDELINES_PING_ROLE_ID}>"
+    allowed = discord.AllowedMentions(roles=[discord.Object(id=STAFF_GUIDELINES_PING_ROLE_ID)])
+    try:
+        msg = await channel.send(content=ping, embed=embed, allowed_mentions=allowed)
+        _set_staff_guidelines_message_id(guild.id, msg.id)
+        try:
+            await msg.add_reaction("✅")
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        logger.info("Staff guidelines panel posted (message %s)", msg.id)
+        return msg
+    except (discord.Forbidden, discord.HTTPException):
+        logger.exception("Could not post staff guidelines panel")
+        return None
+
+
+@bot.command(name="staffguide", aliases=["staffguidelines", "guidelines", "postguidelines"])
+@commands.guild_only()
+@require_staff_rank(5)
+async def staffguide_cmd(ctx, *, mode: str = ""):
+    """Manually refresh the staff guidelines panel (Perm 5+).
+
+    Default: edit in place (or post once if missing).
+    `+staffguide ping` — post a fresh message and ping the staff role again.
+    """
+    force_ping = mode.strip().lower() in {"ping", "repost", "new", "force"}
+    msg = await ensure_staff_guidelines_panel(ctx.guild, force_ping=force_ping)
+    if msg is None:
+        return await ctx.send(
+            embed=build_galaxy_embed(
+                "Could not post or update the staff guidelines panel. Check channel permissions.",
+                title="GALAXY  /  STAFF GUIDELINES", color=ERROR_COLOR, footer="GALAXY  ·  STAFF",
+            ),
+            delete_after=12,
+        )
+    action = "reposted with a role ping" if force_ping else "updated (same message, no repost)"
+    await ctx.send(
+        embed=build_galaxy_embed(
+            f"Staff guidelines **{action}** in <#{STAFF_GUIDELINES_CHANNEL_ID}>.",
+            title="GALAXY  /  STAFF GUIDELINES", color=SUCCESS_COLOR, footer="GALAXY  ·  STAFF",
+        ),
+        delete_after=10,
+    )
+
+
 @bot.command(name="announce", aliases=["announcement"])
 @commands.guild_only()
 @require_staff_rank(5)
