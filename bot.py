@@ -18,14 +18,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger("galaxy_bot")
 
 # ---------------------------------------------------------------------------
-# BOT TOKEN — paste your Discord bot token between the quotes below if you
-# are not using a .env file / host environment variable.
-# Prefer DISCORD_TOKEN in the environment or .env when possible (safer).
-# Environment / .env always wins over the value in this file.
+# BOT TOKEN — set DISCORD_TOKEN in your host's environment variables or in .env.
+# Do not hard-code bot tokens in source files. If a token was exposed, reset it
+# in Discord Developer Portal before deploying.
 # ---------------------------------------------------------------------------
-BOT_TOKEN = "MTU3NDYzNDI3NzMzMTY3MzE1OA.Golr8r.plfJAse9nZkl8f4LztFAutZYQGyEg-OJvEaJ98"  # <- put token here, e.g. BOT_TOKEN = "MTIz...."
-
-TOKEN = (os.getenv("DISCORD_TOKEN", "") or BOT_TOKEN or "").strip()
+TOKEN = (os.getenv("DISCORD_TOKEN", "") or "").strip()
 PREFIX = os.getenv("PREFIX", "+")
 # For multiple servers, optionally set JSON environment variables keyed by
 # Discord server ID. Example:
@@ -9534,8 +9531,7 @@ bot.add_listener(_natural_take_listener, "on_message")
 if not TOKEN:
     raise SystemExit(
         "Galaxy Bot cannot start: no bot token found. "
-        "Either set DISCORD_TOKEN in the environment / .env, "
-        "or paste the token into BOT_TOKEN near the top of this file, then restart."
+        "Set DISCORD_TOKEN in your host environment variables or in a .env file, then restart."
     )
 
 bot.run(TOKEN)
