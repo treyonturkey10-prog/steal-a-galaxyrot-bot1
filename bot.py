@@ -3213,10 +3213,16 @@ async def on_message(message):
 @bot.event
 async def on_message_delete(message):
     """Keep the latest deleted human message per channel, excluding messages cleared via +clear."""
-    if message.id in cleared_message_ids:
+    cleared = message.id in cleared_message_ids
+    if cleared:
         cleared_message_ids.discard(message.id)
-        return
-    remember_deleted_message(message)
+    else:
+        remember_deleted_message(message)
+    try:
+        # +clear deletions are saved for +msglogs but not posted (avoids flooding the log channel)
+        await log_deleted_message(message, post=not cleared)
+    except Exception:
+        logger.exception("Message log (delete) failed")
 
 
 @bot.event
@@ -3225,6 +3231,10 @@ async def on_message_edit(before, after):
     if after.author.bot or not after.guild:
         return
     remember_edited_message(before, after)
+    try:
+        await log_edited_message(before, after)
+    except Exception:
+        logger.exception("Message log (edit) failed")
 
 
 @bot.command(name="snipe")
@@ -7139,108 +7149,121 @@ async def endriddle(ctx):
 
 @bot.command()
 async def help(ctx):
-    """Compact command directory, displayed as one Galaxy panel."""
+    """Command directory. Members only see what they can use; staff see everything."""
+    is_staff = ctx.guild is not None and isinstance(ctx.author, discord.Member) and effective_staff_rank(ctx.author) >= 1
+    P = PREFIX
+
+    if is_staff:
+        intro = (
+            f"Commands use the `{P}` prefix. Reply to a member’s message to use it as the target for supported "
+            f"moderation commands. `{P}snipe` browses deleted and edited messages with ◀ ▶ arrows; `{P}editsnipe` does the same for edits.\n"
+            f"**Staff view:** you can see every command, including staff-only ones."
+        )
+    else:
+        intro = (
+            f"Commands use the `{P}` prefix. Here is everything you can use. "
+            f"`{P}snipe` browses recently deleted and edited messages with ◀ ▶ arrows."
+        )
     embed = discord.Embed(
         title="GALAXY  /  COMMAND GUIDE",
-        description=(
-            f"Commands use the `{PREFIX}` prefix. Reply to a member’s message to use them as the target "
-            f"for supported moderation commands. `{PREFIX}snipe` browses deleted and edited messages (with before/after) using ◀ ▶ arrows; `{PREFIX}editsnipe` does the same for edits."
-        ),
+        description=intro,
         color=GALAXY_COLOR,
         timestamp=discord.utils.utcnow(),
     )
+
+    # ------------------------------ everyone ------------------------------
     embed.add_field(
         name="START HERE",
         value=(
-            f"`{PREFIX}help`  `{PREFIX}ping`  `{PREFIX}perms`  `{PREFIX}botinfo`\n"
-            f"`{PREFIX}userinfo` / `{PREFIX}whois`  `{PREFIX}avatar`  `{PREFIX}mc`\n"
-            f"`{PREFIX}serverinfo`  `{PREFIX}roleinfo`  `{PREFIX}snipe`  `{PREFIX}editsnipe`\n"
-            f"`{PREFIX}poll \"question\" \"opt1\" \"opt2\"`  `{PREFIX}remind <time> <text>`"
+            f"`{P}help`  `{P}ping`  `{P}botinfo`  `{P}mc`  `{P}avatar`  `{P}userinfo` / `{P}whois`\n"
+            f"`{P}snipe`  `{P}editsnipe`  `{P}afk [reason]`  `{P}remind <time> <text>`\n"
+            f"`{P}poll \"question\" \"opt1\" \"opt2\" ...` (up to 10 options, `--multi` for multiple choice)\n"
+            f"`{P}endpoll` ends a poll early (reply to it, or give its message ID)"
         ),
         inline=False,
     )
-    embed.add_field(
-        name="MODERATION",
-        value=(
-            f"`{PREFIX}warn`  `{PREFIX}warnings`  `{PREFIX}clearwarns`  `{PREFIX}unwarn` (Perm 1+)\n"
-            f"`{PREFIX}sanctions @user` (Perm 1+)  `{PREFIX}del sanction <id>` (Perm 2+)\n"
-            f"`{PREFIX}tempmute` / `{PREFIX}timeout <member> <10m/1h/7d>`  `{PREFIX}unmute`\n"
-            f"`{PREFIX}vcmute` / `{PREFIX}vcdeafen` [time] (Perm 4+)  `{PREFIX}vcunmute`  `{PREFIX}vcundeafen`\n"
-            f"`{PREFIX}clear <amount>` / reply `{PREFIX}clear <amount>`  `{PREFIX}kick` (Perm 3+)\n"
-            f"`{PREFIX}ban` (Perm 4+)  `{PREFIX}softban` (Perm 5+)  `{PREFIX}unban`"
-        ),
-        inline=False,
+    coin_lines = (
+        f"`{P}balance` / `{P}bal`  `{P}profile` / `{P}wallet`  `{P}cooldowns`  `{P}leaderboard`\n"
+        f"`{P}daily`  `{P}work` (30m)  `{P}weekly`  `{P}riddle`\n"
+        f"`{P}deposit <amount|all>`  `{P}withdraw <amount|all>`  `{P}rob @user` (3 per day)\n"
+        f"`{P}tradecoins` / `{P}givecoins @user <amount>` — anyone can trade their own coins"
     )
-    embed.add_field(
-        name="SERVER & STAFF TOOLS",
-        value=(
-            f"`{PREFIX}lock`  `{PREFIX}unlock`  `{PREFIX}slowmode`\n"
-            f"`{PREFIX}nick`  `{PREFIX}addrole` / `{PREFIX}delrole` / `{PREFIX}temprole` (Perm 5+)\n"
-            f"`{PREFIX}antiraid on/off/status`\n"
-            f"`{PREFIX}bl` / `{PREFIX}blacklist`  `{PREFIX}unbl` / `{PREFIX}unblacklist`"
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="STAFF STRIKES",
-        value=(
-            f"`{PREFIX}strike`  `{PREFIX}strikes`  `{PREFIX}removestrike <id or message_id>`\n"
-            f"Or reply to the strike message with `{PREFIX}removestrike`. "
-            "Assistant Staff Manager+ only. 1st/2nd/3rd strike roles are applied automatically. "
-            f"Strikes (and those roles) expire after {STAFF_STRIKE_EXPIRE_DAYS} days."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="GALAXY COINS",
-        value=(
-            f"`{PREFIX}balance` / `{PREFIX}bal`  `{PREFIX}daily`  `{PREFIX}tradecoins` / `{PREFIX}givecoins`\n"
-            f"`{PREFIX}cf <amount> [heads/tails]`  `{PREFIX}slots`  `{PREFIX}dice`\n"
-            f"`{PREFIX}deposit <amount|all>`  `{PREFIX}withdraw <amount|all>`  `{PREFIX}rob @user` (3 per day)\n"
-            f"`{PREFIX}resetcoins @user` / `{PREFIX}resetcoins all confirm` (Co-Owner+ by role)\n"
-            f"`{PREFIX}riddle`  `{PREFIX}endriddle` (staff)  `{PREFIX}leaderboard`\n"
-            f"`{PREFIX}addcoins`  `{PREFIX}removecoins` / `{PREFIX}takecoins`  `{PREFIX}setcoins` (Assistant Staff Manager+)\n"
-            "Anyone can trade their own coins. You can bet everything with `all` and pick heads or tails "
-            "(fair 50/50 coin). Riddles post every **30m** — reply to the riddle message "
-            f"or use `{PREFIX}riddle <answer>`. Wrong answers give up to 3 hints. Leaderboard every 3 hours."
-        ),
-        inline=False,
-    )
+    embed.add_field(name="GALAXY COINS", value=coin_lines, inline=False)
     embed.add_field(
         name="CASINO & FUN",
         value=(
-            f"`{PREFIX}casino` full game list\n"
-            f"`{PREFIX}blackjack` `{PREFIX}roulette` `{PREFIX}crash` `{PREFIX}mines` `{PREFIX}hilo` `{PREFIX}wheel`\n"
-            f"`{PREFIX}work` (30m)  `{PREFIX}weekly`  `{PREFIX}8ball`  `{PREFIX}choose a | b | c`  `{PREFIX}afk [reason]`\n"
-            f"`{PREFIX}modstats @user` (Perm 1+)\n"
-            f"`{PREFIX}poll \"question\" \"opt1\" \"opt2\" ...` (up to 10 options, `--multi` for multiple choice)\n"
-            f"`{PREFIX}endpoll` ends a poll early (reply to it, or give its message ID)"
+            f"`{P}casino` full game list\n"
+            f"`{P}cf <amount> [heads/tails]`  `{P}slots`  `{P}dice`  `{P}rps <choice> [bet]`\n"
+            f"`{P}blackjack`  `{P}roulette`  `{P}crash`  `{P}mines`  `{P}hilo`  `{P}wheel`\n"
+            f"`{P}poker @user [@user2 ...] <amount>` — 5-card draw poker for coins\n"
+            f"`{P}8ball`  `{P}choose a | b | c`\n"
+            "Bet everything with `all`. Riddles post every **30m** — reply to the riddle "
+            f"or use `{P}riddle <answer>`. Leaderboard updates every 3 hours."
         ),
         inline=False,
     )
-    embed.add_field(
-        name="CODE DROPS & POKER",
-        value=(
-            f"`{PREFIX}code [amount]` (Trial Director+) — drops a code; first person to type it wins coins.\n"
-            f"`{PREFIX}poker @user [@user2 ...] <amount>` (everyone) — 5-card draw poker for coins; everyone invited gets pinged and chooses Accept or Decline."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="STAFF LEVELS & ACCESS",
-        value=(
-            "**Perm 1 — Trial Moderator / Moderator:** General staff commands and `+sanctions`.\n"
-            "**Perm 2 — Senior Moderator / Head Moderator:** Inherits Perm 1; `+del sanction` and coin balance adjustments.\n"
-            "**Perm 3 — Admin:** Inherits Perm 1–2 and gets `+kick`.\n"
-            "**Perm 4 — Senior Admin / Junior Admin:** Inherits Perm 1–3 and gets `+ban`.\n"
-            "**Perm 5 — Head Admin / Server Manager / Management / DRC / Dev / Axelle:** Inherits Perm 1–4; staff-strike tools.\n"
-            "**Perm 6 — Main Founder / Founder / Co-Owner:** All permission levels, including `+bl` / `+blacklist`.\n\n"
-            "Higher permission levels inherit lower-level access. Staff can moderate only "
-            "members below their rank; equal- or higher-ranked staff are protected."
-        ),
-        inline=False,
-    )
-    embed.set_footer(text=f"GALAXY  ·  COMMAND GUIDE  ·  Prefix: {PREFIX}")
+
+    # ------------------------------ staff only ------------------------------
+    if is_staff:
+        embed.add_field(
+            name="STAFF  /  MODERATION",
+            value=(
+                f"`{P}warn`  `{P}warnings`  `{P}clearwarns`  `{P}unwarn` (Perm 1+)\n"
+                f"`{P}sanctions @user` (Perm 1+)  `{P}del sanction <id>` (Perm 2+)  `{P}modstats @user`\n"
+                f"`{P}tempmute` / `{P}timeout <member> <10m/1h/7d>`  `{P}unmute`\n"
+                f"`{P}vcmute` / `{P}vcdeafen` [time] (Perm 4+)  `{P}vcunmute`  `{P}vcundeafen`\n"
+                f"`{P}clear <amount>` / reply `{P}clear <amount>`  `{P}kick` (Perm 3+)\n"
+                f"`{P}ban` (Perm 4+)  `{P}softban` (Perm 5+)  `{P}unban`"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="STAFF  /  SERVER TOOLS",
+            value=(
+                f"`{P}lock`  `{P}unlock`  `{P}slowmode`  `{P}nick`  `{P}antiraid on/off/status`\n"
+                f"`{P}addrole` / `{P}delrole` / `{P}temprole` (Perm 5+)\n"
+                f"`{P}bl` / `{P}blacklist`  `{P}unbl` / `{P}unblacklist`  `{P}bllist` (Perm 4+)\n"
+                f"`{P}serverinfo`  `{P}roleinfo`  `{P}perms`  `{P}inrole <role>`  `{P}channelinfo [#channel]`\n"
+                f"`{P}stafflist` — team by level, 🏖️ = on LOA  ·  `{P}announce [#channel] <text>` (Perm 5+)"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="STAFF  /  NOTES, LOA & LOGS",
+            value=(
+                f"`{P}note @user <text>`  `{P}notes @user` (sent to your DMs)  `{P}delnote <id>` (Perm 2+)\n"
+                f"`{P}loa` opens the LOA form  ·  `{P}loa 3d reason | notes`  ·  `/loa`\n"
+                f"`{P}loaextend <time>`  `{P}loaend`  `{P}loalist`  `{P}loahistory [@user]`\n"
+                f"`{P}msglogs [@user] [count]` / `/msglogs` — deleted & edited messages, only visible to you"
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="STAFF  /  STRIKES & COIN TOOLS",
+            value=(
+                f"`{P}strike`  `{P}strikes`  `{P}removestrike <id or message_id>` (Assistant Staff Manager+). "
+                f"1st/2nd/3rd strike roles are automatic and expire after {STAFF_STRIKE_EXPIRE_DAYS} days.\n"
+                f"`{P}addcoins`  `{P}removecoins` / `{P}takecoins`  `{P}setcoins` (Assistant Staff Manager+)\n"
+                f"`{P}resetcoins @user` / `{P}resetcoins all confirm` (Co-Owner+)  `{P}endriddle`\n"
+                f"`{P}code [amount]` (Trial Director+) — drops a code; first to type it wins coins."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="STAFF LEVELS & ACCESS",
+            value=(
+                "**Perm 1 — Trial Moderator / Moderator:** General staff commands and `+sanctions`.\n"
+                "**Perm 2 — Senior Moderator / Head Moderator:** Inherits Perm 1; `+del sanction` and coin balance adjustments.\n"
+                "**Perm 3 — Admin:** Inherits Perm 1–2 and gets `+kick`.\n"
+                "**Perm 4 — Senior Admin / Junior Admin:** Inherits Perm 1–3 and gets `+ban`.\n"
+                "**Perm 5 — Head Admin / Server Manager / Management / DRC / Dev / Axelle:** Inherits Perm 1–4; staff-strike tools.\n"
+                "**Perm 6 — Main Founder / Founder / Co-Owner:** All permission levels, including `+bl` / `+blacklist`.\n\n"
+                "Higher permission levels inherit lower-level access. Staff can moderate only "
+                "members below their rank; equal- or higher-ranked staff are protected."
+            ),
+            inline=False,
+        )
+    embed.set_footer(text=f"GALAXY  ·  COMMAND GUIDE  ·  Prefix: {P}" + ("  ·  Staff view" if is_staff else ""))
     await ctx.send(embed=embed)
 
 @bot.event
@@ -9525,6 +9548,1382 @@ async def _natural_take_listener(message):
 
 
 bot.add_listener(_natural_take_listener, "on_message")
+
+# #############################################################################
+# PART 9: LOA (leave of absence) + STAFF MESSAGE LOGS
+#
+#  +loa                   Opens a form (time, reason, handoff notes). Or type it: +loa 3d family trip | Sam covers
+#                         - report goes to the LOA channel with Extend / End buttons (edited in place)
+#                         - adds [LOA] to their current nickname, restored when they return
+#                         - auto-return, DM reminder 24h before the end, pings on them get an "on LOA" notice
+#  +loaextend <time>      Add time (Perm 5+ can do it for others)     /loa  slash version
+#  +loaend [@staff]       Come back early (Perm 5+ can end someone else's LOA)
+#  +loalist / +loahistory Who is away now / past LOAs and 90-day totals
+#
+#  Message logs: every deleted/edited message is posted to the message-logs
+#  channel (and saved for 14 days). Staff (Perm 1+) can look them up with
+#  +msglogs / /msglogs, and ONLY the staff member sees the result
+#  (/msglogs is ephemeral, +msglogs deletes the command and DMs the result).
+# #############################################################################
+LOA_CHANNEL_ID = 1549959625640644728
+MESSAGE_LOG_CHANNEL_ID = 1549960476870451281
+LOA_TAG = "[LOA]"
+LOA_MAX_SECONDS = 90 * 86400
+LOA_END_WORDS = {"end", "return", "back", "over", "done", "finish", "off"}
+LOA_DURATION_RE = re.compile(
+    r"\d+(?:\.\d+)?(?:s|sec|secs|m|min|mins|h|hr|hrs|d|day|days|w|wk|wks|week|weeks)", re.IGNORECASE
+)
+MSGLOG_KEEP_DAYS = 14
+
+db.execute("""CREATE TABLE IF NOT EXISTS loa (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    original_nick TEXT,
+    loa_nick TEXT,
+    nick_changed INTEGER NOT NULL DEFAULT 0,
+    started_at REAL NOT NULL,
+    ends_at REAL,
+    PRIMARY KEY (guild_id, user_id)
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS message_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    message_id INTEGER,
+    kind TEXT NOT NULL,
+    before_text TEXT,
+    after_text TEXT,
+    created_at REAL NOT NULL
+)""")
+db.execute("CREATE INDEX IF NOT EXISTS idx_message_logs_lookup ON message_logs(guild_id, user_id, created_at)")
+db.commit()
+
+
+# ------------------------------- LOA ---------------------------------------
+LOA_ROLE_ID = 0                    # optional: put a role ID here to also give an "On LOA" role (0 = off)
+LOA_MIN_SECONDS = 3600             # shortest LOA: 1 hour
+LOA_REMINDER_SECONDS = 86400       # DM a "your LOA ends soon" reminder this long before the end
+LOA_REMINDER_MIN_TOTAL = 2 * 86400 # only LOAs at least this long get that reminder
+LOA_NOTICE_COOLDOWN = 45           # seconds between "X is on LOA" notices per person per channel
+
+for _col in (
+    "notes TEXT", "report_channel_id INTEGER", "report_message_id INTEGER",
+    "rank_role_id INTEGER", "reminded INTEGER NOT NULL DEFAULT 0",
+):
+    try:
+        db.execute(f"ALTER TABLE loa ADD COLUMN {_col}")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+db.execute("""CREATE TABLE IF NOT EXISTS loa_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    reason TEXT,
+    started_at REAL NOT NULL,
+    ended_at REAL NOT NULL,
+    auto INTEGER NOT NULL DEFAULT 0
+)""")
+db.execute("CREATE INDEX IF NOT EXISTS idx_loa_history_lookup ON loa_history(guild_id, user_id, ended_at)")
+db.commit()
+
+_LOA_UNIT = r"(?:weeks?|wks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m)"
+_LOA_PART = rf"\d+(?:\.\d+)?\s*{_LOA_UNIT}(?![a-z])"
+LOA_PART_RE = re.compile(rf"(\d+(?:\.\d+)?)\s*({_LOA_UNIT})(?![a-z])", re.IGNORECASE)
+LOA_LEAD_RE = re.compile(rf"^\s*((?:{_LOA_PART}\s*(?:(?:,|and|&)\s*(?=\d))?\s*)+)", re.IGNORECASE)
+
+
+def _loa_seconds(duration_text):
+    total = 0.0
+    for number, unit in LOA_PART_RE.findall(duration_text):
+        unit = unit.lower()
+        mult = 604800 if unit.startswith("w") else 86400 if unit.startswith("d") else 3600 if unit.startswith("h") else 60
+        total += float(number) * mult
+    return int(round(total))
+
+
+def split_loa_duration(text):
+    """Pull a leading duration like '3d', '1w2d' or '2 weeks and 3 days' off a string.
+
+    Returns (seconds or None, the rest of the text)."""
+    text = (text or "").strip()
+    match = LOA_LEAD_RE.match(text)
+    if not match:
+        return None, text
+    return _loa_seconds(match.group(1)), text[match.end():].strip()
+
+
+def parse_loa_duration_exact(text):
+    """The whole string must be a duration. Raises ValueError otherwise."""
+    seconds, rest = split_loa_duration(text)
+    if seconds is None or rest:
+        raise ValueError("not a duration")
+    return seconds
+
+
+def build_loa_nick(current_name):
+    """Current name + ' [LOA]', trimmed so it fits Discord's 32-character nickname limit."""
+    suffix = f" {LOA_TAG}"
+    base = (current_name or "").strip()
+    if base.endswith(suffix):
+        return base
+    room = 32 - len(suffix)
+    if len(base) > room:
+        base = base[: room - 1].rstrip() + "…"
+    return base + suffix
+
+
+LOA_COLUMNS = (
+    "user_id", "reason", "original_nick", "loa_nick", "nick_changed", "started_at", "ends_at",
+    "notes", "report_channel_id", "report_message_id", "rank_role_id", "reminded",
+)
+
+
+def get_loa(guild_id, user_id):
+    row = db.execute(
+        f"SELECT {', '.join(LOA_COLUMNS)} FROM loa WHERE guild_id=? AND user_id=?", (guild_id, user_id)
+    ).fetchone()
+    return dict(zip(LOA_COLUMNS, row)) if row else None
+
+
+def _loa_when(ts):
+    return f"<t:{int(ts)}:F>  ·  <t:{int(ts)}:R>"
+
+
+def _safe_text(text, limit=1024):
+    return discord.utils.escape_markdown(discord.utils.escape_mentions(str(text or "")))[:limit]
+
+
+def build_loa_report_embed(member, rec, *, ended_at=None, ended_by_text=None, nick_text=None):
+    """One embed used for the live report AND (edited in place) for the ended report."""
+    active = ended_at is None
+    uid = rec["user_id"]
+    mention = member.mention if member is not None else f"<@{uid}>"
+    embed = discord.Embed(
+        title="GALAXY  /  LEAVE OF ABSENCE",
+        description=(f"{mention} is on leave of absence." if active
+                     else f"{mention} is back from their leave of absence."),
+        color=GALAXY_ACCENT if active else SUCCESS_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    if member is not None:
+        embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="Staff member", value=f"{mention}\n`{uid}`", inline=True)
+    rank = f"<@&{rec['rank_role_id']}>" if rec.get("rank_role_id") else "Unknown"
+    embed.add_field(name="Rank", value=rank, inline=True)
+    embed.add_field(name="Status", value="🟣 **On LOA**" if active else "🟢 **Ended**", inline=True)
+    embed.add_field(name="Started", value=_loa_when(rec["started_at"]), inline=False)
+    if active:
+        if rec.get("ends_at"):
+            total = fmt_remaining(rec["ends_at"] - rec["started_at"])
+            embed.add_field(name="Returning", value=f"{_loa_when(rec['ends_at'])}\n*(total length: {total})*", inline=False)
+        else:
+            embed.add_field(name="Returning", value="No set date. Back when they use `+loaend`.", inline=False)
+    else:
+        embed.add_field(
+            name="Ended",
+            value=f"{_loa_when(ended_at)}\nAway for **{fmt_remaining(max(0, ended_at - rec['started_at']))}** · ended by {ended_by_text}",
+            inline=False,
+        )
+    embed.add_field(name="Reason", value=_safe_text(rec["reason"]) or "—", inline=False)
+    if rec.get("notes"):
+        embed.add_field(name="Handoff notes", value=_safe_text(rec["notes"]), inline=False)
+    if nick_text is None:
+        nick_text = f"`{rec['loa_nick']}`" if rec.get("nick_changed") else "Not changed"
+    embed.add_field(name="Nickname", value=nick_text, inline=False)
+    embed.set_footer(text="GALAXY  ·  LOA REPORTS" + ("" if active else "  ·  closed"))
+    return embed
+
+
+async def _edit_loa_report(guild, rec, embed, view):
+    """Edit the report message in place. Returns True if it worked."""
+    channel_id, message_id = rec.get("report_channel_id"), rec.get("report_message_id")
+    if not channel_id or not message_id:
+        return False
+    channel = await fetch_guild_text_channel(guild, int(channel_id))
+    if channel is None:
+        return False
+    try:
+        msg = await channel.fetch_message(int(message_id))
+        await msg.edit(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+        return True
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        return False
+
+
+async def _post_loa_report(guild, embed, view=None):
+    """Post a new report. Returns the sent message or None."""
+    channel = await fetch_guild_text_channel(guild, LOA_CHANNEL_ID)
+    if channel is None or not hasattr(channel, "send"):
+        logger.warning("LOA channel %s is unavailable in guild %s", LOA_CHANNEL_ID, guild.id)
+        return None
+    try:
+        return await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException):
+        logger.exception("Could not post LOA report in channel %s", LOA_CHANNEL_ID)
+        return None
+
+
+async def _dm_member(member, embed):
+    if member is None:
+        return
+    try:
+        await member.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+async def _loa_role(guild, member, add):
+    if not LOA_ROLE_ID or member is None:
+        return
+    role = guild.get_role(LOA_ROLE_ID)
+    if role is None:
+        return
+    try:
+        if add:
+            await member.add_roles(role, reason="Leave of absence")
+        else:
+            await member.remove_roles(role, reason="Leave of absence ended")
+    except (discord.Forbidden, discord.HTTPException):
+        logger.warning("Could not update the LOA role for %s", member.id)
+
+
+async def _fetch_member(guild, user_id):
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            member = None
+    return member
+
+
+# -- start / extend / end -----------------------------------------------------
+async def start_loa(guild, member, seconds, reason, notes=None):
+    """Put a staff member on LOA. Returns (ok, embed_or_text)."""
+    if get_loa(guild.id, member.id):
+        return False, f"You're already on LOA. Use `{PREFIX}loaend` when you're back, or `{PREFIX}loaextend <time>` to add time."
+    reason = (reason or "").strip()[:500]
+    notes = (notes or "").strip()[:500] or None
+    if not reason:
+        return False, "A reason is required."
+
+    original_nick = member.nick
+    new_nick = build_loa_nick(member.display_name)
+    nick_changed = False
+    try:
+        await member.edit(nick=new_nick, reason="Leave of absence")
+        nick_changed = True
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    await _loa_role(guild, member, True)
+
+    now = time.time()
+    ends_at = now + seconds if seconds else None
+    reminded = 0 if (seconds and seconds >= LOA_REMINDER_MIN_TOTAL) else 1
+    db.execute(
+        "INSERT OR REPLACE INTO loa(guild_id,user_id,reason,original_nick,loa_nick,nick_changed,started_at,ends_at,"
+        "notes,rank_role_id,reminded) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (guild.id, member.id, reason, original_nick, new_nick if nick_changed else None, int(nick_changed),
+         now, ends_at, notes, member.top_role.id, reminded),
+    )
+    db.commit()
+
+    rec = get_loa(guild.id, member.id)
+    nick_text = f"`{new_nick}`" if nick_changed else "Couldn't change it (my role must be above theirs, and I can't edit the server owner)."
+    msg = await _post_loa_report(guild, build_loa_report_embed(member, rec, nick_text=nick_text), LoaReportView())
+    if msg is not None:
+        db.execute(
+            "UPDATE loa SET report_channel_id=?, report_message_id=? WHERE guild_id=? AND user_id=?",
+            (msg.channel.id, msg.id, guild.id, member.id),
+        )
+        db.commit()
+
+    confirm = discord.Embed(
+        title="GALAXY  /  LOA STARTED",
+        description=(
+            f"{member.mention} you're now on leave of absence.\n\n"
+            + (f"**Returning:** {discord.utils.format_dt(discord.utils.utcnow() + timedelta(seconds=seconds), style='F')} "
+               f"({discord.utils.format_dt(discord.utils.utcnow() + timedelta(seconds=seconds), style='R')})\n"
+               if seconds else f"**Returning:** when you use `{PREFIX}loaend`\n")
+            + f"**Nickname:** {'tagged with ' + LOA_TAG if nick_changed else 'unchanged (permissions)'}\n"
+            + ("**Report:** sent to the LOA channel. Use its buttons to extend or end your LOA."
+               if msg is not None else "⚠️ I couldn't post in the LOA channel. Check my access to it.")
+        ),
+        color=SUCCESS_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    confirm.set_footer(text="GALAXY  ·  LOA REPORTS")
+    asyncio.create_task(send_mod_log(
+        guild,
+        f"🏖️ **LOA started**\nStaff: {member} (`{member.id}`)\nUntil: "
+        + (f"<t:{int(ends_at)}:F>" if ends_at else "further notice") + f"\nReason: {reason}",
+    ))
+    return True, confirm
+
+
+async def extend_loa(guild, user_id, add_seconds, by):
+    """Add time to an LOA (or give an open-ended one a return date). Returns (ok, text)."""
+    rec = get_loa(guild.id, user_id)
+    if not rec:
+        return False, "That person isn't on LOA."
+    if add_seconds < LOA_MIN_SECONDS:
+        return False, "Add at least **1 hour**."
+    now = time.time()
+    base = rec["ends_at"] if rec["ends_at"] and rec["ends_at"] > now else now
+    new_end = base + add_seconds
+    if new_end - now > LOA_MAX_SECONDS:
+        return False, "An LOA can't run more than **90 days** from now."
+    reminded = 0 if (new_end - now) > LOA_REMINDER_SECONDS + 120 else 1
+    db.execute(
+        "UPDATE loa SET ends_at=?, reminded=? WHERE guild_id=? AND user_id=?",
+        (new_end, reminded, guild.id, user_id),
+    )
+    db.commit()
+    rec = get_loa(guild.id, user_id)
+    member = await _fetch_member(guild, user_id)
+    embed = build_loa_report_embed(member, rec)
+    if not await _edit_loa_report(guild, rec, embed, LoaReportView()):
+        msg = await _post_loa_report(guild, embed, LoaReportView())
+        if msg is not None:
+            db.execute("UPDATE loa SET report_channel_id=?, report_message_id=? WHERE guild_id=? AND user_id=?",
+                       (msg.channel.id, msg.id, guild.id, user_id))
+            db.commit()
+    asyncio.create_task(send_mod_log(
+        guild, f"⏳ **LOA extended**\nStaff: <@{user_id}> (`{user_id}`)\nBy: {by} (`{by.id}`)\nNew return: <t:{int(new_end)}:F>",
+    ))
+    return True, f"LOA extended. New return: <t:{int(new_end)}:F> (<t:{int(new_end)}:R>)."
+
+
+async def finish_loa(guild, user_id, *, ended_by=None, auto=False):
+    """End an LOA: restore the nickname, update the report in place, DM the member. False if not on LOA."""
+    rec = get_loa(guild.id, user_id)
+    if not rec:
+        return False
+    db.execute("DELETE FROM loa WHERE guild_id=? AND user_id=?", (guild.id, user_id))
+    now = time.time()
+    db.execute(
+        "INSERT INTO loa_history(guild_id,user_id,reason,started_at,ended_at,auto) VALUES(?,?,?,?,?,?)",
+        (guild.id, user_id, rec["reason"], rec["started_at"], now, int(auto)),
+    )
+    db.commit()
+
+    member = await _fetch_member(guild, user_id)
+    nick_note = "Member is no longer in the server."
+    if member is not None:
+        nick_note = "Nickname was not changed."
+        if rec["nick_changed"]:
+            suffix = f" {LOA_TAG}"
+            current = member.nick
+            new_nick, should_edit = None, False
+            if current == rec["loa_nick"]:
+                new_nick, should_edit = rec["original_nick"], True
+            elif current and current.endswith(suffix):
+                new_nick, should_edit = (current[: -len(suffix)].rstrip() or None), True
+            if should_edit:
+                try:
+                    await member.edit(nick=new_nick, reason="Leave of absence ended")
+                    nick_note = "Nickname restored."
+                except (discord.Forbidden, discord.HTTPException):
+                    nick_note = "Couldn't restore the nickname (check my permissions and role order)."
+            else:
+                nick_note = "Nickname was changed manually, so I left it alone."
+        await _loa_role(guild, member, False)
+
+    if auto:
+        who = "automatically (return date reached)"
+    elif ended_by is not None and ended_by.id == user_id:
+        who = "themselves"
+    else:
+        who = ended_by.mention if ended_by is not None else "staff"
+
+    embed = build_loa_report_embed(member, rec, ended_at=now, ended_by_text=who, nick_text=nick_note)
+    if not await _edit_loa_report(guild, rec, embed, None):
+        await _post_loa_report(guild, embed)
+
+    # Quick stats for the logs: how often / how long they've been away lately.
+    since = now - 90 * 86400
+    count, total = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(ended_at - started_at), 0) FROM loa_history "
+        "WHERE guild_id=? AND user_id=? AND ended_at >= ?", (guild.id, user_id, since),
+    ).fetchone()
+    asyncio.create_task(send_mod_log(
+        guild,
+        f"🏁 **LOA ended**\nStaff: <@{user_id}> (`{user_id}`)\nEnded by: {who}\n"
+        f"Away: {fmt_remaining(max(0, now - rec['started_at']))}\n"
+        f"Last 90 days: **{int(count)}** LOA(s), **{fmt_remaining(total)}** total",
+    ))
+    if member is not None and (auto or (ended_by is not None and ended_by.id != user_id)):
+        dm = build_galaxy_embed(
+            f"Your leave of absence in **{discord.utils.escape_markdown(guild.name)}** has ended"
+            + (" because your return date was reached." if auto else f" (ended by {ended_by}).")
+            + "\nWelcome back!",
+            title="GALAXY  /  WELCOME BACK", color=SUCCESS_COLOR, footer="GALAXY  ·  LOA REPORTS",
+        )
+        await _dm_member(member, dm)
+    return True
+
+
+# -- buttons + forms ------------------------------------------------------------
+class LoaExtendModal(discord.ui.Modal, title="Extend LOA"):
+    amount = discord.ui.TextInput(
+        label="How much time to add?", placeholder="e.g. 1d, 3d, 1w, 1w2d, 36h", required=True, max_length=30,
+    )
+
+    def __init__(self, user_id):
+        super().__init__()
+        self.user_id = user_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            seconds = parse_loa_duration_exact(str(self.amount))
+        except ValueError:
+            return await interaction.response.send_message(
+                "I couldn't read that time. Try `3d`, `1w` or `1w2d`.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        ok, text = await extend_loa(interaction.guild, self.user_id, seconds, interaction.user)
+        await interaction.followup.send(("✅ " if ok else "❌ ") + text, ephemeral=True)
+
+
+class LoaReportView(discord.ui.View):
+    """Buttons under every LOA report. Persistent: they keep working after a restart."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _target(self, interaction: discord.Interaction):
+        row = db.execute(
+            "SELECT user_id FROM loa WHERE guild_id=? AND report_message_id=?",
+            (interaction.guild.id, interaction.message.id),
+        ).fetchone()
+        if not row:
+            await interaction.response.send_message("This LOA has already ended.", ephemeral=True)
+            return None
+        uid = int(row[0])
+        user = interaction.user
+        allowed = (
+            user.id == uid or user.id in SPECIAL_USERS or user.id == interaction.guild.owner_id
+            or has_staff_rank(user, 5)
+        )
+        if not allowed:
+            await interaction.response.send_message(
+                "Only the person on LOA, or Perm 5+ staff, can use these buttons.", ephemeral=True)
+            return None
+        return uid
+
+    @discord.ui.button(label="Extend", emoji="⏳", style=discord.ButtonStyle.secondary, custom_id="loa:extend")
+    async def extend_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = await self._target(interaction)
+        if uid is not None:
+            await interaction.response.send_modal(LoaExtendModal(uid))
+
+    @discord.ui.button(label="End LOA", emoji="🏁", style=discord.ButtonStyle.danger, custom_id="loa:end")
+    async def end_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = await self._target(interaction)
+        if uid is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok = await finish_loa(interaction.guild, uid, ended_by=interaction.user)
+        await interaction.followup.send("✅ LOA ended." if ok else "That LOA had already ended.", ephemeral=True)
+
+
+class LoaRequestModal(discord.ui.Modal, title="Leave of Absence"):
+    duration = discord.ui.TextInput(
+        label="How long? (blank = until you return)", placeholder="e.g. 3d, 1w, 1w2d, 36h",
+        required=False, max_length=30,
+    )
+    reason = discord.ui.TextInput(
+        label="Reason", style=discord.TextStyle.paragraph, placeholder="Why are you going on LOA?",
+        required=True, max_length=500,
+    )
+    notes = discord.ui.TextInput(
+        label="Handoff notes (optional)", style=discord.TextStyle.paragraph,
+        placeholder="Who covers for you / anything staff should know", required=False, max_length=500,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        seconds = None
+        raw = str(self.duration).strip()
+        if raw:
+            try:
+                seconds = parse_loa_duration_exact(raw)
+            except ValueError:
+                return await interaction.response.send_message(
+                    "I couldn't read that time. Try `3d`, `1w` or `1w2d`, or leave it blank.", ephemeral=True)
+            if not LOA_MIN_SECONDS <= seconds <= LOA_MAX_SECONDS:
+                return await interaction.response.send_message(
+                    "An LOA has to be between **1 hour and 90 days**.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        ok, result = await start_loa(interaction.guild, interaction.user, seconds, str(self.reason), str(self.notes))
+        if isinstance(result, discord.Embed):
+            await interaction.followup.send(embed=result, ephemeral=True)
+        else:
+            await interaction.followup.send(result, ephemeral=True)
+
+
+class LoaRequestView(discord.ui.View):
+    """The panel shown by a bare +loa."""
+
+    def __init__(self, author_id):
+        super().__init__(timeout=180)
+        self.author_id = author_id
+        self.message = None
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("This isn't your panel. Run `+loa` yourself.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except (discord.NotFound, discord.HTTPException):
+                pass
+
+    @discord.ui.button(label="File my LOA", emoji="🏖️", style=discord.ButtonStyle.primary)
+    async def open_form(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if get_loa(interaction.guild.id, interaction.user.id):
+            return await interaction.response.send_message(
+                f"You're already on LOA. Use `{PREFIX}loaend` or the buttons on your report.", ephemeral=True)
+        await interaction.response.send_modal(LoaRequestModal())
+
+
+# -- scheduler (auto-return + reminders) -----------------------------------------
+async def loa_scheduler():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            now = time.time()
+            for guild_id, user_id in db.execute(
+                "SELECT guild_id, user_id FROM loa WHERE ends_at IS NOT NULL AND ends_at <= ?", (now,)
+            ).fetchall():
+                guild = bot.get_guild(int(guild_id))
+                if guild is not None:
+                    await finish_loa(guild, int(user_id), auto=True)
+            for guild_id, user_id, ends_at in db.execute(
+                "SELECT guild_id, user_id, ends_at FROM loa WHERE ends_at IS NOT NULL AND reminded=0 AND ends_at - ? <= ?",
+                (now, LOA_REMINDER_SECONDS),
+            ).fetchall():
+                db.execute("UPDATE loa SET reminded=1 WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+                db.commit()
+                guild = bot.get_guild(int(guild_id))
+                member = await _fetch_member(guild, int(user_id)) if guild else None
+                if member is not None:
+                    await _dm_member(member, build_galaxy_embed(
+                        f"Your leave of absence ends <t:{int(ends_at)}:R> (<t:{int(ends_at)}:F>).\n"
+                        f"Need more time? Press **Extend** on your LOA report or use `{PREFIX}loaextend <time>`.",
+                        title="GALAXY  /  LOA ENDING SOON", color=WARN_COLOR, footer="GALAXY  ·  LOA REPORTS",
+                    ))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("LOA scheduler pass failed")
+        await asyncio.sleep(60)
+
+
+async def _loa_on_ready():
+    if not getattr(bot, "_loa_view_added", False):
+        bot.add_view(LoaReportView())   # keeps old report buttons working after restarts
+        bot._loa_view_added = True
+    task = getattr(bot, "loa_task", None)
+    if task is None or task.done():
+        bot.loa_task = asyncio.create_task(loa_scheduler())
+
+
+bot.add_listener(_loa_on_ready, "on_ready")
+
+
+# People pinging someone on LOA get a short notice (the reason stays private).
+_loa_notice_last = {}
+
+
+async def _loa_mention_listener(message):
+    if message.guild is None or message.author.bot or not message.mentions:
+        return
+    now = time.time()
+    notices = []
+    for user in message.mentions[:5]:
+        if user.id == message.author.id or user.bot:
+            continue
+        key = (message.channel.id, user.id)
+        if now - _loa_notice_last.get(key, 0) < LOA_NOTICE_COOLDOWN:
+            continue
+        rec = get_loa(message.guild.id, user.id)
+        if not rec:
+            continue
+        _loa_notice_last[key] = now
+        back = f"back <t:{int(rec['ends_at'])}:R>" if rec["ends_at"] else "no return date set"
+        notices.append(f"**{_safe_text(user.display_name, 60)}** is on leave of absence ({back}).")
+    if len(_loa_notice_last) > 500:
+        _loa_notice_last.clear()
+    if notices:
+        try:
+            await send_panel(message.channel, "\n".join(notices), title="GALAXY  /  ON LOA", color=WARN_COLOR, delete_after=20)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+
+bot.add_listener(_loa_mention_listener, "on_message")
+
+
+# -- commands ---------------------------------------------------------------------
+LOA_USAGE = (
+    f"**File an LOA**\n"
+    f"`{PREFIX}loa` · opens a form (reason, time, handoff notes)\n"
+    f"`{PREFIX}loa 3d family trip` · back automatically in 3 days\n"
+    f"`{PREFIX}loa 1w2d exams | Sam covers my tickets` · text after `|` = handoff notes\n"
+    f"`{PREFIX}loa school break` · no time = until `{PREFIX}loaend`\n\n"
+    f"**Manage it**\n"
+    f"`{PREFIX}loaextend 2d` · add time  ·  `{PREFIX}loaend` · come back  ·  `{PREFIX}loalist` · who's away\n"
+    f"`{PREFIX}loahistory [@user]` · past LOAs\n\n"
+    "Times: `h` hours · `d` days · `w` weeks, and they can be combined (`1w2d`). Min **1 hour**, max **90 days**."
+)
+
+
+@bot.command(name="loa", aliases=["leaveofabsence"])
+@commands.guild_only()
+@require_perm1()
+async def loa_cmd(ctx, *, args: str = None):
+    """Go on leave of absence. Run +loa on its own for a form, or +loa [time] <reason> | [notes]."""
+    text = (args or "").strip()
+    first = text.split(None, 1)[0].lower() if text else ""
+    if first in LOA_END_WORDS and len(text.split()) == 1:
+        return await _end_own_loa(ctx)
+    if first in {"extend", "add"}:
+        return await loaextend_cmd(ctx, args=text.split(None, 1)[1] if len(text.split()) > 1 else "")
+    if first in {"help", "?"}:
+        return await ctx.send(embed=build_galaxy_embed(LOA_USAGE, title="GALAXY  /  LOA", color=GALAXY_COLOR, footer="GALAXY  ·  LOA REPORTS"))
+
+    if get_loa(ctx.guild.id, ctx.author.id):
+        return await ctx.send(f"You're already on LOA. Use `{PREFIX}loaend` when you're back, or `{PREFIX}loaextend <time>`.")
+
+    if not text:
+        view = LoaRequestView(ctx.author.id)
+        view.message = await ctx.send(embed=build_galaxy_embed(
+            "Press the button to fill out your leave of absence.\n\n"
+            "You'll pick how long you'll be away, give a reason, and can leave handoff notes. "
+            f"Prefer typing? `{PREFIX}loa 3d family trip` works too (`{PREFIX}loa help` for more).",
+            title="GALAXY  /  LEAVE OF ABSENCE", color=GALAXY_ACCENT, footer="GALAXY  ·  LOA REPORTS",
+        ), view=view)
+        return
+
+    seconds, rest = split_loa_duration(text)
+    reason, _, notes = rest.partition("|")
+    reason, notes = reason.strip(), notes.strip()
+    if not reason:
+        return await ctx.send(embed=build_galaxy_embed(
+            "Add a reason too.\nExample: `" + PREFIX + "loa " + (text.split()[0] if seconds else "3d") + " family trip`",
+            title="GALAXY  /  LOA", color=WARN_COLOR, footer="GALAXY  ·  LOA REPORTS"))
+    if seconds is not None and not LOA_MIN_SECONDS <= seconds <= LOA_MAX_SECONDS:
+        return await ctx.send("An LOA has to be between **1 hour and 90 days**.")
+    ok, result = await start_loa(ctx.guild, ctx.author, seconds, reason, notes)
+    if isinstance(result, discord.Embed):
+        await ctx.send(embed=result)
+    else:
+        await ctx.send(result)
+
+
+async def _end_own_loa(ctx):
+    ok = await finish_loa(ctx.guild, ctx.author.id, ended_by=ctx.author)
+    if not ok:
+        return await ctx.send("You're not on LOA right now.")
+    await ctx.send(embed=build_galaxy_embed(
+        f"{ctx.author.mention} welcome back. Your LOA has ended and your nickname was restored.",
+        title="GALAXY  /  LOA ENDED", color=SUCCESS_COLOR, footer="GALAXY  ·  LOA REPORTS",
+    ))
+
+
+def _can_manage_other_loa(member):
+    return member.id in SPECIAL_USERS or member.id == member.guild.owner_id or has_staff_rank(member, 5)
+
+
+@bot.command(name="loaend", aliases=["unloa", "loareturn", "endloa"])
+@commands.guild_only()
+@require_perm1()
+async def loaend_cmd(ctx, who: FlexibleMember = None):
+    """End your LOA early. Perm 5+ can end someone else's: +loaend @user"""
+    if who is None or who.id == ctx.author.id:
+        return await _end_own_loa(ctx)
+    if not _can_manage_other_loa(ctx.author):
+        return await ctx.send("Only Perm 5+ staff can end someone else's LOA.")
+    if not await finish_loa(ctx.guild, who.id, ended_by=ctx.author):
+        return await ctx.send(f"{who.display_name} isn't on LOA.")
+    await ctx.send(embed=build_galaxy_embed(
+        f"{who.mention}'s LOA was ended by {ctx.author.mention}.",
+        title="GALAXY  /  LOA ENDED", color=SUCCESS_COLOR, footer="GALAXY  ·  LOA REPORTS",
+    ))
+
+
+@bot.command(name="loaextend", aliases=["extendloa", "loaadd"])
+@commands.guild_only()
+@require_perm1()
+async def loaextend_cmd(ctx, *, args: str = ""):
+    """Add time to your LOA: +loaextend 2d  (Perm 5+: +loaextend @user 2d)"""
+    text = args.strip()
+    target_id = ctx.author.id
+    found = re.match(r"^(?:<@!?(\d{15,22})>|(\d{15,22}))\s+(.*)$", text, re.S)
+    if found:
+        target_id = int(found.group(1) or found.group(2))
+        text = found.group(3).strip()
+    try:
+        seconds = parse_loa_duration_exact(text)
+    except ValueError:
+        return await ctx.send(f"Tell me how much time to add. Example: `{PREFIX}loaextend 2d` (or `1w`, `36h`).")
+    if target_id != ctx.author.id and not _can_manage_other_loa(ctx.author):
+        return await ctx.send("Only Perm 5+ staff can extend someone else's LOA.")
+    ok, result = await extend_loa(ctx.guild, target_id, seconds, ctx.author)
+    await ctx.send(("✅ " if ok else "❌ ") + result)
+
+
+@bot.command(name="loalist", aliases=["loas", "onloa"])
+@commands.guild_only()
+@require_perm1()
+async def loalist_cmd(ctx):
+    """Everyone currently on LOA, soonest return first."""
+    rows = db.execute(
+        "SELECT user_id, reason, started_at, ends_at FROM loa WHERE guild_id=? "
+        "ORDER BY ends_at IS NULL, ends_at ASC, started_at ASC",
+        (ctx.guild.id,),
+    ).fetchall()
+    embed = discord.Embed(title="GALAXY  /  ACTIVE LOAS", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow())
+    if not rows:
+        embed.description = "Nobody is on leave of absence right now. 🎉"
+    else:
+        lines = []
+        for user_id, reason, started_at, ends_at in rows:
+            back = f"back <t:{int(ends_at)}:R>" if ends_at else "no return date"
+            lines.append(f"<@{user_id}> · since <t:{int(started_at)}:R> · **{back}**\n┗ {_safe_text(reason, 120)}")
+        embed.description = "\n\n".join(lines)[:4000]
+    embed.set_footer(text=f"GALAXY  ·  {len(rows)} on LOA")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="loahistory", aliases=["loalog", "loastats"])
+@commands.guild_only()
+@require_perm1()
+async def loahistory_cmd(ctx, who: FlexibleMember = None):
+    """Past LOAs for you (or someone else)."""
+    target = who or ctx.author
+    now = time.time()
+    rows = db.execute(
+        "SELECT reason, started_at, ended_at, auto FROM loa_history WHERE guild_id=? AND user_id=? "
+        "ORDER BY id DESC LIMIT 10", (ctx.guild.id, target.id),
+    ).fetchall()
+    count, total = db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(ended_at - started_at), 0) FROM loa_history "
+        "WHERE guild_id=? AND user_id=? AND ended_at >= ?", (ctx.guild.id, target.id, now - 90 * 86400),
+    ).fetchone()
+    current = get_loa(ctx.guild.id, target.id)
+    embed = discord.Embed(title="GALAXY  /  LOA HISTORY", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow())
+    embed.set_author(name=target.display_name, icon_url=target.display_avatar.url)
+    embed.description = f"{target.mention} · `{target.id}`"
+    embed.add_field(name="Last 90 days", value=f"**{int(count)}** LOA(s) · **{fmt_remaining(total)}** away", inline=True)
+    embed.add_field(
+        name="Right now",
+        value=(f"On LOA" + (f", back <t:{int(current['ends_at'])}:R>" if current["ends_at"] else ", no return date")) if current else "Not on LOA",
+        inline=True,
+    )
+    if rows:
+        lines = [
+            f"<t:{int(s)}:d> → <t:{int(e)}:d> · **{fmt_remaining(e - s)}**{' · auto' if a else ''}\n┗ {_safe_text(r, 100)}"
+            for r, s, e, a in rows
+        ]
+        embed.add_field(name="Recent LOAs", value="\n".join(lines)[:1024], inline=False)
+    else:
+        embed.add_field(name="Recent LOAs", value="No finished LOAs on record.", inline=False)
+    embed.set_footer(text="GALAXY  ·  LOA REPORTS")
+    await ctx.send(embed=embed)
+
+
+@bot.tree.command(name="loa", description="Staff only: go on leave of absence.")
+@discord.app_commands.guild_only()
+@discord.app_commands.describe(
+    reason="Why you're going on LOA",
+    duration="How long, e.g. 3d, 1w, 1w2d (leave empty = until you return)",
+    notes="Handoff notes: who covers you, anything staff should know",
+)
+async def loa_slash(interaction: discord.Interaction, reason: str, duration: str = None, notes: str = None):
+    if not isinstance(interaction.user, discord.Member) or not has_perm1(interaction.user):
+        return await interaction.response.send_message("Staff only.", ephemeral=True)
+    seconds = None
+    if duration and duration.strip():
+        try:
+            seconds = parse_loa_duration_exact(duration)
+        except ValueError:
+            return await interaction.response.send_message("I couldn't read that time. Try `3d`, `1w` or `1w2d`.", ephemeral=True)
+        if not LOA_MIN_SECONDS <= seconds <= LOA_MAX_SECONDS:
+            return await interaction.response.send_message("An LOA has to be between **1 hour and 90 days**.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    ok, result = await start_loa(interaction.guild, interaction.user, seconds, reason, notes)
+    if isinstance(result, discord.Embed):
+        await interaction.followup.send(embed=result, ephemeral=True)
+    else:
+        await interaction.followup.send(result, ephemeral=True)
+
+
+# --------------------------- MESSAGE LOGS ----------------------------------
+def _clip(text, limit):
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _msglog_store(message, kind, before_text, after_text):
+    cutoff = time.time() - MSGLOG_KEEP_DAYS * 86400
+    db.execute("DELETE FROM message_logs WHERE created_at < ?", (cutoff,))
+    db.execute(
+        "INSERT INTO message_logs(guild_id,channel_id,user_id,message_id,kind,before_text,after_text,created_at) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (message.guild.id, message.channel.id, message.author.id, message.id, kind,
+         before_text, after_text, time.time()),
+    )
+    db.commit()
+
+
+async def _post_message_log(guild, embed):
+    channel = await fetch_guild_text_channel(guild, MESSAGE_LOG_CHANNEL_ID)
+    if channel is None or not hasattr(channel, "send"):
+        logger.warning("Message logs channel %s is unavailable in guild %s", MESSAGE_LOG_CHANNEL_ID, guild.id)
+        return
+    try:
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException):
+        logger.exception("Could not post to the message logs channel")
+
+
+async def log_deleted_message(message, *, post=True):
+    """Save a deleted message and (unless it came from +clear) post it to the message logs channel."""
+    if not message.guild or message.author.bot or message.channel.id == MESSAGE_LOG_CHANNEL_ID:
+        return
+    attachments = [a.url for a in message.attachments[:4]]
+    if not (message.content or "").strip() and not attachments:
+        return
+    stored = (message.content or "").strip()
+    if attachments:
+        stored = (stored + "\n" + "\n".join(attachments)).strip()
+    _msglog_store(message, "delete", stored, None)
+    if not post:
+        return
+    embed = discord.Embed(
+        title="GALAXY  /  MESSAGE DELETED",
+        description=discord.utils.escape_mentions(_clip(message.content, 3500)) or "*No text (attachment only).*",
+        color=ERROR_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_author(name=str(message.author), icon_url=message.author.display_avatar.url)
+    embed.add_field(name="Author", value=f"{message.author.mention}\n`{message.author.id}`", inline=True)
+    embed.add_field(name="Channel", value=message.channel.mention, inline=True)
+    embed.add_field(name="Sent", value=discord.utils.format_dt(message.created_at, style="R"), inline=True)
+    if attachments:
+        embed.add_field(name="Attachments", value="\n".join(attachments)[:1024], inline=False)
+    embed.set_footer(text="GALAXY  ·  MESSAGE LOGS")
+    await _post_message_log(message.guild, embed)
+
+
+async def log_edited_message(before, after):
+    if not after.guild or after.author.bot or after.channel.id == MESSAGE_LOG_CHANNEL_ID:
+        return
+    old, new = (before.content or "").strip(), (after.content or "").strip()
+    if old == new:
+        return
+    _msglog_store(after, "edit", old, new)
+    embed = discord.Embed(
+        title="GALAXY  /  MESSAGE EDITED",
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_author(name=str(after.author), icon_url=after.author.display_avatar.url)
+    embed.add_field(name="Before", value=discord.utils.escape_mentions(_clip(old, 1000)) or "*empty*", inline=False)
+    embed.add_field(name="After", value=discord.utils.escape_mentions(_clip(new, 1000)) or "*empty*", inline=False)
+    embed.add_field(name="Author", value=f"{after.author.mention}\n`{after.author.id}`", inline=True)
+    embed.add_field(name="Channel", value=after.channel.mention, inline=True)
+    embed.add_field(name="Jump", value=f"[Open message]({after.jump_url})", inline=True)
+    embed.set_footer(text="GALAXY  ·  MESSAGE LOGS")
+    await _post_message_log(after.guild, embed)
+
+
+def build_msglogs_embed(guild, user_id=None, count=10):
+    count = max(1, min(int(count), 25))
+    query = "SELECT kind, user_id, channel_id, before_text, after_text, created_at FROM message_logs WHERE guild_id=?"
+    params = [guild.id]
+    if user_id is not None:
+        query += " AND user_id=?"
+        params.append(user_id)
+    query += " ORDER BY id DESC LIMIT ?"
+    params.append(count)
+    rows = db.execute(query, params).fetchall()
+
+    embed = discord.Embed(title="GALAXY  /  MESSAGE LOGS", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow())
+    scope = f"<@{user_id}>" if user_id is not None else "the whole server"
+    if not rows:
+        embed.description = f"No logged deletes or edits for {scope} in the last {MSGLOG_KEEP_DAYS} days."
+    else:
+        lines, used = [], 0
+        for kind, uid, channel_id, before_text, after_text, created_at in rows:
+            def flat(value):
+                return discord.utils.escape_mentions(_clip(" ".join((value or "").split()), 200)).replace("`", "'")
+            if kind == "edit":
+                body = f"✏️ **Edited** · <t:{int(created_at)}:R> · <@{uid}> · <#{channel_id}>\n> `{flat(before_text)}` → `{flat(after_text)}`"
+            else:
+                body = f"🗑️ **Deleted** · <t:{int(created_at)}:R> · <@{uid}> · <#{channel_id}>\n> {flat(before_text) or '*empty*'}"
+            if used + len(body) > 3900:
+                break
+            lines.append(body)
+            used += len(body) + 2
+        embed.description = "\n\n".join(lines)
+    embed.set_footer(text=f"GALAXY  ·  {len(rows)} shown for {('user' if user_id else 'server')}  ·  only you can see this")
+    return embed
+
+
+@bot.tree.command(name="msglogs", description="Staff only: see recent deleted/edited messages (only you can see it).")
+@discord.app_commands.guild_only()
+@discord.app_commands.describe(user="Only show this member's messages", count="How many entries (1-25)")
+async def msglogs_slash(interaction: discord.Interaction, user: discord.User = None, count: int = 10):
+    if not isinstance(interaction.user, discord.Member) or not has_perm1(interaction.user):
+        return await interaction.response.send_message("Staff only.", ephemeral=True)
+    await interaction.response.send_message(
+        embed=build_msglogs_embed(interaction.guild, user.id if user else None, count),
+        ephemeral=True,
+    )
+
+
+@bot.command(name="msglogs", aliases=["messagelogs", "mlogs"])
+@commands.guild_only()
+@require_perm1()
+async def msglogs_cmd(ctx, *, args: str = ""):
+    """+msglogs [@user] [count]. The command is deleted and the result is DMed to you only."""
+    user_id, count = None, 10
+    for token in args.split():
+        found = re.fullmatch(r"<@!?(\d{15,22})>|(\d{15,22})", token)
+        if found:
+            user_id = int(found.group(1) or found.group(2))
+        elif token.isdigit():
+            count = int(token)
+    embed = build_msglogs_embed(ctx.guild, user_id, count)
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+    try:
+        await ctx.author.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException):
+        await ctx.send(
+            f"{ctx.author.mention} I couldn't DM you. Open your DMs or use `/msglogs` (only you can see it).",
+            delete_after=10,
+        )
+
+
+
+# #############################################################################
+# PART 10: EXTRA COMMANDS
+#
+#  Staff notes      +note @user <text>   +notes @user (DMed to you)   +delnote <id> (Perm 2+)
+#  +stafflist       Staff team by permission level, with an LOA marker (Perm 1+)
+#  +profile         Wallet, bank, rank and every cooldown in one panel (everyone)
+#  +cooldowns       Just the cooldown timers (everyone)
+#  +rps             Rock paper scissors, optionally for coins (everyone)
+#  +inrole <role>   Who has a role (Perm 1+)
+#  +channelinfo     Details about a channel (Perm 1+)
+#  +bllist          Everyone on the blacklist (Perm 4+)
+#  +announce        Post a clean announcement panel in any channel (Perm 5+)
+# #############################################################################
+MEMBER_ALLOWED_COMMANDS.update({"profile", "wallet", "stats", "cooldowns", "cooldown", "cd", "rps", "rockpaperscissors"})
+AUTO_DELETE_COMMANDS.update({"note", "notes", "delnote", "announce"})
+
+db.execute("""CREATE TABLE IF NOT EXISTS staff_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+)""")
+db.execute("CREATE INDEX IF NOT EXISTS idx_staff_notes_lookup ON staff_notes(guild_id, user_id)")
+db.commit()
+
+
+def _db_time_label(raw):
+    """SQLite 'YYYY-MM-DD HH:MM:SS' (UTC) -> Discord timestamp text."""
+    try:
+        ts = int(datetime.strptime(str(raw), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+        return f"<t:{ts}:d>"
+    except (TypeError, ValueError):
+        return f"`{raw}`"
+
+
+# ------------------------------ STAFF NOTES --------------------------------
+@bot.command(name="note", aliases=["addnote"])
+@commands.guild_only()
+@require_perm1()
+async def note_cmd(ctx, member: FlexibleMember, *, text: str):
+    """Save a private staff note about someone. +note @user <text>"""
+    text = text.strip()[:900]
+    if not text:
+        return await ctx.send(f"Write the note too. Example: `{PREFIX}note @user keeps arguing about the rules`")
+    cursor = db.execute(
+        "INSERT INTO staff_notes(guild_id,user_id,author_id,note) VALUES(?,?,?,?)",
+        (ctx.guild.id, member.id, ctx.author.id, text),
+    )
+    db.commit()
+    count = db.execute(
+        "SELECT COUNT(*) FROM staff_notes WHERE guild_id=? AND user_id=?", (ctx.guild.id, member.id)
+    ).fetchone()[0]
+    await ctx.send(embed=build_galaxy_embed(
+        f"📝 Note **#{cursor.lastrowid}** saved for {member.mention}. They now have **{count}** note(s).\n"
+        f"Read them with `{PREFIX}notes @user` (sent to your DMs).",
+        title="GALAXY  /  NOTE SAVED", color=SUCCESS_COLOR, footer="GALAXY  ·  STAFF NOTES",
+    ), delete_after=12)
+    asyncio.create_task(send_mod_log(
+        ctx.guild,
+        f"📝 **Staff note #{cursor.lastrowid}**\nAbout: {member} (`{member.id}`)\nBy: {ctx.author} (`{ctx.author.id}`)\nNote: {text}",
+    ))
+
+
+@bot.command(name="notes", aliases=["viewnotes", "shownotes"])
+@commands.guild_only()
+@require_perm1()
+async def notes_cmd(ctx, member: FlexibleMember):
+    """Read the staff notes about someone. The result is DMed to you only."""
+    rows = db.execute(
+        "SELECT id, author_id, note, created_at FROM staff_notes WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 15",
+        (ctx.guild.id, member.id),
+    ).fetchall()
+    embed = discord.Embed(title="GALAXY  /  STAFF NOTES", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow())
+    embed.set_author(name=str(member), icon_url=member.display_avatar.url)
+    embed.description = f"{member.mention} · `{member.id}`"
+    if not rows:
+        embed.add_field(name="Notes", value="No staff notes on file.", inline=False)
+    else:
+        lines, used = [], 0
+        for note_id, author_id, note, created_at in rows:
+            block = (f"**#{note_id}** · {_db_time_label(created_at)} · <@{author_id}>\n"
+                     f"> {discord.utils.escape_mentions(note)}")
+            if used + len(block) > 3700:
+                break
+            lines.append(block)
+            used += len(block) + 2
+        embed.description += "\n\n" + "\n\n".join(lines)
+    embed.set_footer(text=f"GALAXY  ·  {len(rows)} shown  ·  only you can see this")
+    try:
+        await ctx.author.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException):
+        await ctx.send(f"{ctx.author.mention} I couldn't DM you. Open your DMs so I can send the notes privately.", delete_after=10)
+
+
+@bot.command(name="delnote", aliases=["removenote"])
+@commands.guild_only()
+@require_staff_rank(2)
+async def delnote_cmd(ctx, note_id: int):
+    """Delete a staff note by its number (Perm 2+)."""
+    row = db.execute(
+        "SELECT user_id, note FROM staff_notes WHERE guild_id=? AND id=?", (ctx.guild.id, note_id)
+    ).fetchone()
+    if not row:
+        return await ctx.send("I couldn't find a note with that number.", delete_after=10)
+    db.execute("DELETE FROM staff_notes WHERE guild_id=? AND id=?", (ctx.guild.id, note_id))
+    db.commit()
+    await ctx.send(f"🗑️ Deleted note **#{note_id}** about <@{row[0]}>.", delete_after=10)
+    asyncio.create_task(send_mod_log(
+        ctx.guild,
+        f"🗑️ **Staff note deleted**\nNote: #{note_id} about <@{row[0]}> (`{row[0]}`)\nBy: {ctx.author} (`{ctx.author.id}`)\nWas: {row[1]}",
+    ))
+
+
+# ------------------------------ STAFF LIST ---------------------------------
+STAFF_LEVEL_LABELS = {
+    6: "OWNERSHIP", 5: "LEADERSHIP", 4: "SENIOR ADMINISTRATION",
+    3: "ADMINISTRATION", 2: "SENIOR MODERATION", 1: "MODERATION",
+}
+
+
+@bot.command(name="stafflist", aliases=["staffteam", "staff"])
+@commands.guild_only()
+@require_perm1()
+async def stafflist_cmd(ctx):
+    """The whole staff team by permission level. 🏖️ = on LOA."""
+    on_loa = {int(r[0]) for r in db.execute("SELECT user_id FROM loa WHERE guild_id=?", (ctx.guild.id,)).fetchall()}
+    by_level = {level: [] for level in STAFF_LEVEL_LABELS}
+    for m in ctx.guild.members:
+        if m.bot:
+            continue
+        rank = max((ROLE_RANK.get(r.id, 0) for r in m.roles), default=0)
+        if rank:
+            by_level[rank].append(m)
+
+    total = sum(len(v) for v in by_level.values())
+    away = sum(1 for v in by_level.values() for m in v if m.id in on_loa)
+    embed = discord.Embed(
+        title="GALAXY  /  STAFF TEAM",
+        description=f"**{total}** staff members · **{away}** on LOA 🏖️",
+        color=GALAXY_ACCENT, timestamp=discord.utils.utcnow(),
+    )
+    for level in sorted(STAFF_LEVEL_LABELS, reverse=True):
+        members = sorted(by_level[level], key=lambda m: m.display_name.casefold())
+        if not members:
+            continue
+        shown, used = [], 0
+        for m in members:
+            piece = m.mention + (" 🏖️" if m.id in on_loa else "")
+            if used + len(piece) + 3 > 930:
+                break
+            shown.append(piece)
+            used += len(piece) + 3
+        extra = len(members) - len(shown)
+        value = " · ".join(shown) + (f"\n*+{extra} more*" if extra > 0 else "")
+        embed.add_field(name=f"PERM {level}  /  {STAFF_LEVEL_LABELS[level]}  ({len(members)})", value=value, inline=False)
+    embed.set_footer(text="GALAXY  ·  STAFF TEAM")
+    await ctx.send(embed=embed)
+
+
+# ------------------------- PROFILE / COOLDOWNS ------------------------------
+def _cooldown_lines(guild_id, user_id):
+    now = datetime.now(timezone.utc)
+    daily_left = 0.0
+    row = db.execute("SELECT last_daily FROM galaxy_coins WHERE guild_id=? AND user_id=?", (guild_id, user_id)).fetchone()
+    if row and row[0]:
+        try:
+            last = datetime.fromisoformat(str(row[0]).strip().replace(" ", "T", 1))
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            daily_left = max(0.0, 86400 - (now - last).total_seconds())
+        except (ValueError, TypeError):
+            daily_left = 0.0
+    work_left = cooldown_remaining(guild_id, user_id, "work", WORK_COOLDOWN_SECONDS)
+    weekly_left = cooldown_remaining(guild_id, user_id, "weekly", WEEKLY_COOLDOWN_SECONDS)
+    day = now.strftime("%Y-%m-%d")
+    used = db.execute(
+        "SELECT attempts FROM rob_log WHERE guild_id=? AND user_id=? AND day=?", (guild_id, user_id, day)
+    ).fetchone()
+    rob_left = max(0, ROB_DAILY_LIMIT - (int(used[0]) if used else 0))
+
+    def line(label, command, left):
+        return f"✅ **{label}** · ready (`{PREFIX}{command}`)" if left <= 0 else f"⏳ **{label}** · {fmt_remaining(left)}"
+
+    return [
+        line("Daily", "daily", daily_left),
+        line("Work", "work", work_left),
+        line("Weekly", "weekly", weekly_left),
+        f"🦹 **Rob attempts** · {rob_left}/{ROB_DAILY_LIMIT} left today",
+    ]
+
+
+@bot.command(name="profile", aliases=["wallet", "stats"])
+@commands.guild_only()
+async def profile_cmd(ctx, member: FlexibleMember = None):
+    """Wallet, bank, rank and cooldowns. +profile [@user]"""
+    member = member or ctx.author
+    wallet = get_coin_balance(ctx.guild.id, member.id)
+    bank = get_bank_balance(ctx.guild.id, member.id)
+    if wallet > 0:
+        ahead = db.execute(
+            "SELECT COUNT(*) FROM galaxy_coins WHERE guild_id=? AND (balance > ? OR (balance=? AND user_id<?))",
+            (ctx.guild.id, wallet, wallet, member.id),
+        ).fetchone()[0]
+        rank_text = f"#{int(ahead) + 1}"
+    else:
+        rank_text = "Unranked"
+    staff_rank = effective_staff_rank(member)
+    embed = discord.Embed(title="GALAXY  /  PROFILE", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow())
+    embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+    embed.description = f"{member.mention}" + (f" · Staff Perm **{staff_rank}**" if staff_rank else "")
+    embed.add_field(name="Wallet", value=f"**{wallet:,}**", inline=True)
+    embed.add_field(name="Bank", value=f"**{bank:,}**", inline=True)
+    embed.add_field(name="Net worth", value=f"**{clamp_coins(wallet + bank):,}**", inline=True)
+    embed.add_field(name="Wallet rank", value=f"**{rank_text}**", inline=True)
+    if member.joined_at:
+        embed.add_field(name="Joined", value=discord.utils.format_dt(member.joined_at, style="R"), inline=True)
+    embed.add_field(name="Cooldowns", value="\n".join(_cooldown_lines(ctx.guild.id, member.id)), inline=False)
+    embed.set_footer(text="GALAXY  ·  PROFILE")
+    coin_file = apply_galaxy_coin_icon(embed)
+    if coin_file:
+        await ctx.send(embed=embed, file=coin_file)
+    else:
+        embed.set_thumbnail(url=member.display_avatar.url)
+        await ctx.send(embed=embed)
+
+
+@bot.command(name="cooldowns", aliases=["cooldown", "cd"])
+@commands.guild_only()
+async def cooldowns_cmd(ctx):
+    """Your daily / work / weekly / rob timers."""
+    await ctx.send(embed=build_galaxy_embed(
+        "\n".join(_cooldown_lines(ctx.guild.id, ctx.author.id)),
+        title="GALAXY  /  COOLDOWNS", color=GALAXY_ACCENT, footer="GALAXY  ·  COINS",
+    ))
+
+
+# ---------------------------------- RPS -------------------------------------
+RPS_EMOJI = {"rock": "🪨", "paper": "📄", "scissors": "✂️"}
+RPS_ALIASES = {
+    "r": "rock", "rock": "rock", "p": "paper", "paper": "paper",
+    "s": "scissors", "scissor": "scissors", "scissors": "scissors",
+}
+RPS_BEATS = {"rock": "scissors", "paper": "rock", "scissors": "paper"}
+
+
+@bot.command(name="rps", aliases=["rockpaperscissors"])
+@commands.guild_only()
+@commands.cooldown(1, 3, commands.BucketType.user)
+async def rps_cmd(ctx, choice: str, bet: str = None):
+    """Rock paper scissors vs the bot. +rps rock  ·  +rps paper 500 (win = 2x)"""
+    pick = RPS_ALIASES.get(choice.strip().lower())
+    if pick is None:
+        return await ctx.send(f"Pick **rock**, **paper** or **scissors**. Example: `{PREFIX}rps rock` or `{PREFIX}rps paper 500`.")
+    stake = 0
+    if bet is not None:
+        stake = await _take_bet(ctx, bet)
+        if stake is None:
+            return
+    bot_pick = random.choice(list(RPS_EMOJI))
+    head = f"You: {RPS_EMOJI[pick]} **{pick}**  ·  Me: {RPS_EMOJI[bot_pick]} **{bot_pick}**"
+    if pick == bot_pick:
+        outcome, color = "**Draw!**", WARN_COLOR
+        if stake:
+            change_coins(ctx.guild.id, ctx.author.id, stake)
+            outcome += " Your bet was returned."
+    elif RPS_BEATS[pick] == bot_pick:
+        outcome, color = "**You win!**", SUCCESS_COLOR
+        if stake:
+            payout = _payout(stake, 2)
+            change_coins(ctx.guild.id, ctx.author.id, payout)
+            outcome += f" **+{payout - stake:,}** Galaxy Coins"
+    else:
+        outcome, color = "**I win.**", ERROR_COLOR
+        if stake:
+            outcome += f" You lost **-{stake:,}** Galaxy Coins."
+    text = f"{head}\n\n{outcome}"
+    if stake:
+        text += f"\nBalance: **{get_coin_balance(ctx.guild.id, ctx.author.id):,}**"
+    await ctx.send(embed=build_galaxy_embed(text, title="GALAXY  /  ROCK PAPER SCISSORS", color=color, footer="GALAXY  ·  FUN"))
+
+
+# ------------------------------ LOOKUP TOOLS --------------------------------
+@bot.command(name="inrole", aliases=["rolemembers"])
+@commands.guild_only()
+@require_perm1()
+async def inrole_cmd(ctx, *, role_name: str = None):
+    """List who has a role. +inrole Event Host"""
+    if not role_name:
+        return await ctx.send(f"Tell me which role. Example: `{PREFIX}inrole Event Host`")
+    role = await find_role_by_name(ctx, role_name)
+    if role is None:
+        return await ctx.send("I couldn't find that role. Ping it, use the name, or paste the role ID.")
+    members = sorted(role.members, key=lambda m: m.display_name.casefold())
+    embed = discord.Embed(
+        title="GALAXY  /  ROLE MEMBERS",
+        color=role.color if role.color.value else GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    shown, used = [], 0
+    for m in members:
+        if used + len(m.mention) + 3 > 3800:
+            break
+        shown.append(m.mention)
+        used += len(m.mention) + 3
+    extra = len(members) - len(shown)
+    embed.description = (
+        f"{role.mention} · **{len(members):,}** member(s)\n\n"
+        + (" · ".join(shown) if shown else "Nobody has this role.")
+        + (f"\n\n*+{extra:,} more*" if extra > 0 else "")
+    )
+    embed.set_footer(text="GALAXY  ·  LOOKUP")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="channelinfo", aliases=["ci", "chinfo"])
+@commands.guild_only()
+@require_perm1()
+async def channelinfo_cmd(ctx, channel: discord.abc.GuildChannel = None):
+    """Details about a channel. +channelinfo [#channel]"""
+    channel = channel or ctx.channel
+    embed = discord.Embed(title="GALAXY  /  CHANNEL INFO", color=GALAXY_ACCENT, timestamp=discord.utils.utcnow())
+    embed.description = f"{channel.mention} · **{discord.utils.escape_markdown(channel.name)}**"
+    embed.add_field(name="ID", value=f"`{channel.id}`", inline=True)
+    embed.add_field(name="Type", value=type(channel).__name__.replace("Channel", " channel"), inline=True)
+    embed.add_field(name="Category", value=channel.category.name if getattr(channel, "category", None) else "None", inline=True)
+    embed.add_field(name="Created", value=discord.utils.format_dt(channel.created_at, style="R"), inline=True)
+    embed.add_field(name="Position", value=f"**{channel.position}**", inline=True)
+    slow = getattr(channel, "slowmode_delay", None)
+    if slow is not None:
+        embed.add_field(name="Slowmode", value=format_duration_label(slow) if slow else "Off", inline=True)
+    if getattr(channel, "is_nsfw", None) and channel.is_nsfw():
+        embed.add_field(name="NSFW", value="Yes", inline=True)
+    if getattr(channel, "bitrate", None):
+        embed.add_field(name="Bitrate", value=f"{channel.bitrate // 1000} kbps", inline=True)
+        embed.add_field(name="User limit", value=str(channel.user_limit) if channel.user_limit else "Unlimited", inline=True)
+    topic = getattr(channel, "topic", None)
+    if topic:
+        embed.add_field(name="Topic", value=discord.utils.escape_mentions(topic)[:1024], inline=False)
+    embed.set_footer(text="GALAXY  ·  LOOKUP")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="bllist", aliases=["blacklisted", "blacklistlist"])
+@commands.guild_only()
+@require_staff_rank(4)
+async def bllist_cmd(ctx):
+    """Everyone on the blacklist (Perm 4+)."""
+    rows = db.execute(
+        "SELECT user_id, moderator_id, reason, created_at FROM blacklist WHERE guild_id=? ORDER BY created_at DESC LIMIT 25",
+        (ctx.guild.id,),
+    ).fetchall()
+    embed = discord.Embed(title="GALAXY  /  BLACKLIST", color=ERROR_COLOR, timestamp=discord.utils.utcnow())
+    if not rows:
+        embed.description = "Nobody is blacklisted."
+    else:
+        lines, used = [], 0
+        for user_id, mod_id, reason, created_at in rows:
+            block = (f"<@{user_id}> (`{user_id}`) · {_db_time_label(created_at)} · by <@{mod_id}>\n"
+                     f"┗ {_safe_text(reason, 150)}")
+            if used + len(block) > 3900:
+                break
+            lines.append(block)
+            used += len(block) + 2
+        embed.description = "\n\n".join(lines)
+    embed.set_footer(text=f"GALAXY  ·  {len(rows)} shown  ·  {PREFIX}unbl <id> to remove")
+    await ctx.send(embed=embed)
+
+
+# -------------------------------- ANNOUNCE ----------------------------------
+@bot.command(name="announce", aliases=["announcement"])
+@commands.guild_only()
+@require_staff_rank(5)
+async def announce_cmd(ctx, *, args: str = ""):
+    """Post a clean announcement panel. +announce [#channel] <text>"""
+    text, channel = args.strip(), ctx.channel
+    found = re.match(r"^<#(\d{15,22})>\s*(.*)$", text, re.S)
+    if found:
+        channel = await fetch_guild_text_channel(ctx.guild, int(found.group(1)))
+        text = found.group(2).strip()
+        if channel is None or not hasattr(channel, "send"):
+            return await ctx.send("I can't post in that channel.", delete_after=10)
+    if not text:
+        return await ctx.send(f"Usage: `{PREFIX}announce [#channel] <text>`", delete_after=10)
+    me_perms = channel.permissions_for(ctx.guild.me)
+    if not (me_perms.view_channel and me_perms.send_messages):
+        return await ctx.send(f"I don't have permission to post in {channel.mention}.", delete_after=10)
+    if not channel.permissions_for(ctx.author).send_messages and ctx.author.id not in SPECIAL_USERS:
+        return await ctx.send(f"You can't post in {channel.mention} yourself.", delete_after=10)
+    embed = build_galaxy_embed(
+        text[:3900], title="GALAXY  /  ANNOUNCEMENT", color=GALAXY_ACCENT,
+        footer=f"Posted by {ctx.author.display_name}  ·  GALAXY",
+    )
+    try:
+        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException):
+        return await ctx.send("Discord wouldn't let me post that announcement.", delete_after=10)
+    if channel.id != ctx.channel.id:
+        await ctx.send(f"✅ Announcement posted in {channel.mention}.", delete_after=8)
+    asyncio.create_task(send_mod_log(
+        ctx.guild,
+        f"📢 **Announcement**\nBy: {ctx.author} (`{ctx.author.id}`)\nChannel: {channel.mention}\nText: {text[:900]}",
+    ))
+
+
 if not TOKEN:
     raise SystemExit(
         "Galaxy Bot cannot start: no bot token found. "
