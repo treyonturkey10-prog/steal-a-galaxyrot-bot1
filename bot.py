@@ -1816,6 +1816,10 @@ async def on_ready():
         bot.galaxy_leaderboard_task = asyncio.create_task(galaxy_leaderboard_scheduler())
     if not getattr(bot, "auto_code_task", None) or bot.auto_code_task.done():
         bot.auto_code_task = asyncio.create_task(auto_code_scheduler())
+    # Post (or refresh) the partnership requirements panel. Runs once per start.
+    if not getattr(bot, "_panels_synced", False):
+        bot._panels_synced = True
+        asyncio.create_task(sync_partnership_panel())
 
 
 @bot.event
@@ -8649,6 +8653,107 @@ async def _auto_delete_invocation(ctx):
 
 
 bot.add_listener(_auto_delete_invocation, "on_command")
+
+
+# #############################################################################
+# PART 5: PARTNERSHIP REQUIREMENTS PANEL
+# Posted once (with an @here ping). On every restart the bot finds the same
+# message and only EDITS it if the text below changed, so it never duplicates.
+# To change the panel: edit PARTNERSHIP_PANEL_LINES, then restart the bot.
+# Note: Discord never pings on an edit, so @here only fires when the panel is
+# first posted (or re-posted because someone deleted it).
+# #############################################################################
+PARTNERSHIP_PANEL_CHANNEL_ID = 1574966383383683134
+PARTNERSHIP_PANEL_KEY = "partnership_requirements"
+PARTNERSHIP_PANEL_TITLE = "partnership requirements"
+PARTNERSHIP_PANEL_LINES = (
+    "0-50: we ping: nothing you ping: @everyone",
+    "50-100: we ping: nothing you ping: @everyone",
+    "150-250: we ping: @here you ping: @everyone",
+    "250-350: we ping: @here you ping: @everyone",
+    "400+: we ping: @everyone you ping: @everyone",
+)
+
+db.execute("""CREATE TABLE IF NOT EXISTS panel_messages (
+    guild_id INTEGER NOT NULL,
+    panel_key TEXT NOT NULL,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, panel_key)
+)""")
+db.commit()
+
+
+def build_partnership_panel_embed():
+    # Plain mentions inside an embed never ping anyone, so this text is safe.
+    embed = discord.Embed(
+        title=PARTNERSHIP_PANEL_TITLE,
+        description="\n\n".join(PARTNERSHIP_PANEL_LINES),
+        color=GALAXY_ACCENT,
+    )
+    embed.set_footer(text="GALAXY  ·  PARTNERSHIPS")
+    return embed
+
+
+def _partnership_panel_matches(message, embed):
+    if not message.embeds:
+        return False
+    current = message.embeds[0]
+    return (
+        (current.title or "") == (embed.title or "")
+        and (current.description or "") == (embed.description or "")
+        and ((current.footer.text if current.footer else "") or "")
+        == ((embed.footer.text if embed.footer else "") or "")
+        and current.color == embed.color
+    )
+
+
+async def sync_partnership_panel():
+    """Send the panel if it doesn't exist yet; otherwise edit it only if it changed."""
+    await bot.wait_until_ready()
+    for guild in bot.guilds:
+        channel = await fetch_guild_text_channel(guild, PARTNERSHIP_PANEL_CHANNEL_ID)
+        if channel is None or not hasattr(channel, "send"):
+            continue  # this server doesn't have the panel channel
+        try:
+            embed = build_partnership_panel_embed()
+            row = db.execute(
+                "SELECT channel_id, message_id FROM panel_messages WHERE guild_id=? AND panel_key=?",
+                (guild.id, PARTNERSHIP_PANEL_KEY),
+            ).fetchone()
+
+            existing = None
+            if row and int(row[0]) == channel.id:
+                try:
+                    existing = await channel.fetch_message(int(row[1]))
+                except discord.NotFound:
+                    existing = None  # deleted, so it gets re-posted below
+
+            if existing is not None:
+                if not _partnership_panel_matches(existing, embed):
+                    await existing.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                    logger.info("Partnership panel edited in guild %s", guild.id)
+                else:
+                    logger.info("Partnership panel already up to date in guild %s", guild.id)
+                continue
+
+            sent = await channel.send(
+                content="@here",
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False),
+            )
+            db.execute(
+                "INSERT INTO panel_messages(guild_id, panel_key, channel_id, message_id) VALUES(?,?,?,?) "
+                "ON CONFLICT(guild_id, panel_key) DO UPDATE SET "
+                "channel_id=excluded.channel_id, message_id=excluded.message_id",
+                (guild.id, PARTNERSHIP_PANEL_KEY, channel.id, sent.id),
+            )
+            db.commit()
+            logger.info("Partnership panel posted in guild %s", guild.id)
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not post/edit the partnership panel in guild %s", guild.id)
+        except Exception:
+            logger.exception("Partnership panel sync failed in guild %s", guild.id)
 
 
 if not TOKEN:
