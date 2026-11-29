@@ -72,7 +72,7 @@ GALAXY_GAME_INTERVAL_SECONDS = 30 * 60  # New riddle every 30 minutes.
 # Secret answer DMs for staff oversight (not posted publicly).
 RIDDLE_ANSWER_DM_USER_ID = 1532561566271017009
 # Chance (0.0–1.0) that a scheduled/staff riddle pings the riddle role ("dead chat" ping).
-RIDDLE_PING_CHANCE = 0.45
+RIDDLE_PING_CHANCE = 0.20  # ~20% chance a riddle pings the role
 # On join: briefly mention the new member in these channels, then delete the pings.
 # Labels are shown in the welcome DM so members know where they were notified.
 JOIN_GHOST_PING_CHANNELS = (
@@ -2015,7 +2015,10 @@ async def on_ready():
     db.commit()
     try:
         await bot.change_presence(
-            activity=discord.Game(name="Steal A Galacticrot"),
+            activity=discord.Streaming(
+                name="Steal A Galacticrot",
+                url="https://www.twitch.tv/discord",
+            ),
             status=discord.Status.online,
         )
     except Exception:
@@ -3253,9 +3256,15 @@ async def handle_dm_chat(message):
 
 @bot.event
 async def on_message(message):
-    # DMs first — always try to chat back
+    # DMs: no casual chat replies. Application answers are handled by
+    # _application_dm_listener; prefix commands in DMs still work via process_commands.
     if message.guild is None:
-        await handle_dm_chat(message)
+        if message.author.bot:
+            return
+        content = (message.content or "").strip()
+        # Still allow prefix commands from DMs (e.g. +help) without chatting back
+        if content.startswith(PREFIX):
+            await bot.process_commands(message)
         return
     if message.author.id == GIVEAWAY_BOT_ID:
         # Winner / end message → auto-pay Galaxy Coins when the prize is coins
@@ -6894,7 +6903,7 @@ def require_director_plus():
 
 CODE_EXPIRE_SECONDS = 10 * 60      # an unclaimed code expires after 10 minutes
 CODE_PING_ROLE_ID = 1571339142816858132  # role that can get pinged when a code drops
-CODE_PING_CHANCE = 0.45  # chance (0.0-1.0) that an AUTOMATIC drop pings the role (+code always pings)
+CODE_PING_CHANCE = 0.20  # ~20% chance a code drop pings the role (auto and manual)
 MAX_CODE_REWARD = MAX_SQLITE_INT  # manual code rewards may use any positive SQLite-safe coin amount
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I confusion
 active_codes = {}                  # (guild_id, "manual"|"auto") -> {"code", "amount", "channel_id", ...}
@@ -7094,7 +7103,7 @@ async def code_cmd(ctx, amount: str = None, stock: str = "1"):
 
     await _send_code_drop(
         ctx.channel, reward, ctx.author.id, f"{ctx.author} (`{ctx.author.id}`)",
-        always_ping=True, stock=claim_stock,
+        always_ping=False, stock=claim_stock,
     )
 
 
@@ -12555,51 +12564,56 @@ def build_staff_app_panel_embed():
     embed = discord.Embed(
         title="Staff Applications",
         description=(
-            "Thank you for your interest in joining the **Steal A Galacticrot** staff team.\n\n"
-            "Staff are responsible for upholding server standards, handling moderation fairly, "
-            "and representing the community with maturity. Please only apply if you are prepared "
-            "to take that responsibility seriously.\n\n"
-            "Press **Apply** below. The bot will message you privately with the application questions. "
-            "Complete every question in order. You will receive confirmation once your application is submitted."
+            "Applications are open for members seeking to join the "
+            "**Steal A Galacticrot** staff team.\n\n"
+            "Staff uphold server standards, moderate fairly, and set an example "
+            "for the community. Apply only if you are prepared to meet that standard."
         ),
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
     )
     embed.add_field(
-        name="Expectations",
+        name="Role on acceptance",
+        value="**Trial Moderator** — you join the staff team under supervision.",
+        inline=False,
+    )
+    embed.add_field(
+        name="Requirements",
         value=(
             "• Consistent activity in the server\n"
-            "• Clear understanding of the rules and Discord Terms of Service\n"
-            "• Calm, impartial judgment under pressure\n"
-            "• Reliable availability for moderation duties"
+            "• Strong understanding of the rules and Discord Terms of Service\n"
+            "• Fair, calm judgment under pressure\n"
+            "• Reliable availability for moderation"
         ),
         inline=False,
     )
     embed.add_field(
-        name="If accepted",
+        name="How to apply",
         value=(
-            "You will receive the **Trial Moderator** role and join the staff team "
-            "under supervision."
+            "1. Press **Apply** below\n"
+            "2. Open your DMs with the bot\n"
+            "3. Answer each question in order\n"
+            "4. Wait for a decision — you will be notified by DM"
         ),
         inline=False,
     )
     embed.add_field(
         name="If denied",
         value=(
-            "You will **not** join the staff team. You may reapply at a later date "
-            "if circumstances change."
+            "You will **not** join the staff team. "
+            "You may reapply at a later date if circumstances change."
         ),
         inline=False,
     )
     embed.add_field(
-        name="Note",
+        name="Important",
         value=(
-            "Incomplete, low-effort, or dishonest applications will be declined "
-            "without further discussion."
+            "Incomplete, low-effort, or dishonest applications are declined. "
+            "Manager Team reviews all submissions."
         ),
         inline=False,
     )
-    embed.set_footer(text="GALAXY  ·  STAFF APPLICATIONS  ·  Steal A Galacticrot")
+    embed.set_footer(text="Steal A Galacticrot  ·  Role Management")
     return embed
 
 
@@ -12607,14 +12621,17 @@ def build_helper_app_panel_embed():
     embed = discord.Embed(
         title="Helper Applications",
         description=(
-            "Thank you for your interest in the **Helper** role.\n\n"
-            "Helpers support the community by guiding members and assisting day-to-day activity. "
-            "This is not a moderation position. Helpers do not issue warnings, timeouts, kicks, or bans.\n\n"
-            "Press **Apply** below. The bot will message you privately with the application questions. "
-            "Complete every question in order. You will receive confirmation once your application is submitted."
+            "Applications are open for the **Helper** role.\n\n"
+            "Helpers support the community by guiding members and assisting daily activity. "
+            "This is **not** a moderation position. Helpers do not warn, timeout, kick, or ban."
         ),
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(
+        name="Roles on acceptance",
+        value="**Helper** and **Staff Team**.",
+        inline=False,
     )
     embed.add_field(
         name="Responsibilities",
@@ -12622,12 +12639,12 @@ def build_helper_app_panel_embed():
             "• Welcome and assist new members\n"
             "• Answer common questions and direct members to the correct channels\n"
             "• Report rule violations to staff when necessary\n"
-            "• Support events and general community activity when asked"
+            "• Support events and community activity when asked"
         ),
         inline=False,
     )
     embed.add_field(
-        name="Expectations",
+        name="Requirements",
         value=(
             "• Patient, clear communication\n"
             "• Solid knowledge of the server layout and rules\n"
@@ -12636,29 +12653,32 @@ def build_helper_app_panel_embed():
         inline=False,
     )
     embed.add_field(
-        name="If accepted",
+        name="How to apply",
         value=(
-            "You will receive the **Helper** role and the **Staff Team** role."
+            "1. Press **Apply** below\n"
+            "2. Open your DMs with the bot\n"
+            "3. Answer each question in order\n"
+            "4. Wait for a decision — you will be notified by DM"
         ),
         inline=False,
     )
     embed.add_field(
         name="If denied",
         value=(
-            "You will **not** join the helper or staff team. You may reapply at a later date "
-            "if circumstances change."
+            "You will **not** join the helper or staff team. "
+            "You may reapply at a later date if circumstances change."
         ),
         inline=False,
     )
     embed.add_field(
-        name="Note",
+        name="Important",
         value=(
-            "Incomplete or low-effort applications will be declined. "
-            "Answer honestly and thoroughly."
+            "Incomplete or low-effort applications are declined. "
+            "Answer honestly. Manager Team reviews all submissions."
         ),
         inline=False,
     )
-    embed.set_footer(text="GALAXY  ·  HELPER APPLICATIONS  ·  Steal A Galacticrot")
+    embed.set_footer(text="Steal A Galacticrot  ·  Role Management")
     return embed
 
 
@@ -12676,17 +12696,14 @@ async def _dm_app_question(user, session):
         return await _finish_app_session(user, session)
 
     q = questions[idx]
+    label = "Staff Application" if session["app_type"] == "staff" else "Helper Application"
     embed = discord.Embed(
-        title=f"{session['app_type'].title()} Applications",
-        description=(
-            f"**{idx + 1}/{total}.** {q}\n\n"
-            "Reply to this DM with your answer.\n"
-            "Type `cancel` anytime to stop."
-        ),
+        title=label,
+        description=f"**Question {idx + 1} of {total}**\n\n{q}",
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
     )
-    embed.set_footer(text="GALAXY  ·  APPLICATIONS")
+    embed.set_footer(text="Reply in this DM · type cancel to stop · Steal A Galacticrot · Role Management")
     try:
         await user.send(embed=embed)
         return True
@@ -12752,7 +12769,7 @@ async def _finish_app_session(user, session):
             value=discord.utils.escape_mentions(str(value))[:1024] or "—",
             inline=False,
         )
-    embed.set_footer(text=f"GALAXY  ·  APPLICATION #{app_id}  ·  PENDING")
+    embed.set_footer(text=f"{app_id}  ·  PENDING  ·  Steal A Galacticrot  ·  Role Management")
 
     ping = f"<@&{MANAGER_TEAM_ROLE_ID}>"
     allowed = discord.AllowedMentions(roles=[discord.Object(id=MANAGER_TEAM_ROLE_ID)])
@@ -12784,13 +12801,29 @@ async def _finish_app_session(user, session):
         await user.send(embed=build_galaxy_embed(
             "Your application has been submitted.\n"
             "You’ll get a DM here when it’s accepted or denied — sit tight.",
-            title="GALAXY  /  APPLICATION SUBMITTED",
+            title="Application Submitted",
             color=SUCCESS_COLOR,
-            footer="GALAXY  ·  APPLICATIONS",
+            footer="Steal A Galacticrot  ·  Role Management",
         ))
     except (discord.Forbidden, discord.HTTPException):
         pass
     return True
+
+
+def _app_start_dm_embed(app_type: str):
+    total = len(_app_questions(app_type))
+    embed = discord.Embed(
+        title="Staff Application" if app_type == "staff" else "Helper Application",
+        description=(
+            f"Your application has started.\n\n"
+            f"You will receive **{total}** questions. Reply to each one in this DM.\n"
+            f"Type `cancel` at any time to withdraw."
+        ),
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text="Steal A Galacticrot  ·  Role Management")
+    return embed
 
 
 async def _open_application_modal(interaction: discord.Interaction, app_type: str):
@@ -12829,16 +12862,7 @@ async def _open_application_modal(interaction: discord.Interaction, app_type: st
 
     # Open / verify DM before claiming the session
     try:
-        await interaction.user.send(
-            embed=build_galaxy_embed(
-                f"Starting your **{app_type}** application.\n"
-                f"I’ll ask **{len(_app_questions(app_type))}** questions one at a time. "
-                f"Reply in this DM. Type `cancel` to stop anytime.",
-                title="GALAXY  /  APPLICATION",
-                color=GALAXY_ACCENT,
-                footer="GALAXY  ·  APPLICATIONS",
-            )
-        )
+        await interaction.user.send(embed=_app_start_dm_embed(app_type))
     except (discord.Forbidden, discord.HTTPException):
         return await interaction.response.send_message(
             "I can’t DM you. Open your DMs (Privacy Settings → allow server members / messages from bots) and try again.",
@@ -12918,7 +12942,7 @@ async def _repost_app_decision(guild, *, app_id, app_type, user_id, answers_json
         value=f"**{status.title()}** by {reviewer.mention}\n{roles_note}",
         inline=False,
     )
-    embed.set_footer(text=f"GALAXY  ·  APPLICATION #{app_id}")
+    embed.set_footer(text=f"#{app_id}  ·  Steal A Galacticrot  ·  Role Management")
     try:
         await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
     except (discord.Forbidden, discord.HTTPException):
@@ -13031,7 +13055,7 @@ class ApplicationReviewView(discord.ui.View):
                 value=f"**Accepted** by {interaction.user.mention}\n{roles_note}",
                 inline=False,
             )
-            embed.set_footer(text=f"GALAXY  ·  APPLICATION #{data['id']}  ·  ACCEPTED")
+            embed.set_footer(text=f"#{data['id']}  ·  ACCEPTED  ·  Steal A Galacticrot  ·  Role Management")
             await interaction.message.edit(embed=embed, view=None)
         except (discord.Forbidden, discord.HTTPException):
             logger.exception("Could not edit accepted application message")
@@ -13060,9 +13084,9 @@ class ApplicationReviewView(discord.ui.View):
                 )
                 await member.send(embed=build_galaxy_embed(
                     note,
-                    title="GALAXY  /  APPLICATION ACCEPTED",
+                    title="Application Accepted",
                     color=SUCCESS_COLOR,
-                    footer="GALAXY  ·  APPLICATIONS",
+                    footer="Steal A Galacticrot  ·  Role Management",
                 ))
             except (discord.Forbidden, discord.HTTPException):
                 pass
@@ -13106,7 +13130,7 @@ class ApplicationReviewView(discord.ui.View):
                 value=f"**Denied** by {interaction.user.mention}",
                 inline=False,
             )
-            embed.set_footer(text=f"GALAXY  ·  APPLICATION #{data['id']}  ·  DENIED")
+            embed.set_footer(text=f"#{data['id']}  ·  DENIED  ·  Steal A Galacticrot  ·  Role Management")
             await interaction.message.edit(embed=embed, view=None)
         except (discord.Forbidden, discord.HTTPException):
             logger.exception("Could not edit denied application message")
@@ -13128,9 +13152,9 @@ class ApplicationReviewView(discord.ui.View):
                 await member.send(embed=build_galaxy_embed(
                     f"Your **{data['app_type']}** application was **denied**.\n"
                     "You can apply again later if things change.",
-                    title="GALAXY  /  APPLICATION DENIED",
+                    title="Application Denied",
                     color=ERROR_COLOR,
-                    footer="GALAXY  ·  APPLICATIONS",
+                    footer="Steal A Galacticrot  ·  Role Management",
                 ))
             except (discord.Forbidden, discord.HTTPException):
                 pass
@@ -13224,9 +13248,9 @@ async def _application_dm_listener(message):
         try:
             await message.channel.send(embed=build_galaxy_embed(
                 "Application cancelled. You can start again from the panel anytime.",
-                title="GALAXY  /  APPLICATION",
+                title="Application",
                 color=WARN_COLOR,
-                footer="GALAXY  ·  APPLICATIONS",
+                footer="Steal A Galacticrot  ·  Role Management",
             ))
         except (discord.Forbidden, discord.HTTPException):
             pass
