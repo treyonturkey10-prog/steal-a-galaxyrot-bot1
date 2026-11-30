@@ -457,6 +457,29 @@ bot = commands.Bot(
     allowed_mentions=discord.AllowedMentions.none(),
 )
 BOT_STARTED_AT = time.time()
+
+# Users who can NEVER use any bot command (prefix or slash), regardless of roles/admin.
+COMMAND_BANNED_USER_IDS = {841710745897009212}
+
+
+@bot.check
+async def _global_command_ban(ctx):
+    return ctx.author.id not in COMMAND_BANNED_USER_IDS
+
+
+async def _slash_command_ban_check(interaction: discord.Interaction) -> bool:
+    if interaction.user.id in COMMAND_BANNED_USER_IDS:
+        try:
+            await interaction.response.send_message(
+                "You can't use this bot's commands.", ephemeral=True
+            )
+        except (discord.HTTPException, discord.InteractionResponded):
+            pass
+        return False
+    return True
+
+
+bot.tree.interaction_check = _slash_command_ban_check
 active_reminders = {}  # user_id -> list of asyncio.Task
 # Coins live in sqlite at /data/raiders.sqlite3 (hardcoded for Railway volumes).
 # Mount a volume at /data so this file survives deploys. The bot never wipes balances.
@@ -3275,7 +3298,7 @@ async def on_message(message):
             return
         content = (message.content or "").strip()
         # Still allow prefix commands from DMs (e.g. +help) without chatting back
-        if content.startswith(PREFIX):
+        if content.startswith(PREFIX) and message.author.id not in COMMAND_BANNED_USER_IDS:
             await bot.process_commands(message)
         return
     if message.author.id == GIVEAWAY_BOT_ID:
@@ -3485,6 +3508,8 @@ async def on_message(message):
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             member = None
     command_context = await bot.get_context(message)
+    if message.author.id in COMMAND_BANNED_USER_IDS and command_context.command is not None:
+        return
     if member is not None and not member_command_is_allowed(member, command_context.command):
         return
 
@@ -12985,6 +13010,37 @@ async def _repost_app_decision(guild, *, app_id, app_type, user_id, answers_json
         logger.exception("Could not post %s application #%s", status, app_id)
 
 
+class AppTicketCloseView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Close ticket", emoji="🔒", style=discord.ButtonStyle.danger,
+                       custom_id="galaxy_app:ticket_close")
+    async def close_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            return await interaction.response.send_message("Server only.", ephemeral=True)
+        if not _app_can_review(interaction.user):
+            return await interaction.response.send_message(
+                "Only the **Manager Team** can close this ticket.", ephemeral=True
+            )
+        await interaction.response.send_message(
+            f"🔒 Ticket closed by {interaction.user.mention}. Deleting in 5 seconds…",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        channel = interaction.channel
+        asyncio.create_task(send_mod_log(
+            interaction.guild,
+            f"🔒 **Application ticket closed**\n"
+            f"Channel: #{getattr(channel, 'name', '?')}\n"
+            f"Closed by: {interaction.user} (`{interaction.user.id}`)",
+        ))
+        await asyncio.sleep(5)
+        try:
+            await channel.delete(reason=f"Application ticket closed by {interaction.user}")
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not delete application ticket channel")
+
+
 class AppReasonModal(discord.ui.Modal):
     reason = discord.ui.TextInput(
         label="Reason",
@@ -13366,6 +13422,7 @@ class ApplicationReviewView(discord.ui.View):
                     color=GALAXY_ACCENT,
                     footer="Steal A Galacticrot  ·  Role Management",
                 ),
+                view=AppTicketCloseView(),
                 allowed_mentions=discord.AllowedMentions(users=[interaction.user, applicant]),
             )
         except (discord.Forbidden, discord.HTTPException):
@@ -13474,6 +13531,7 @@ async def _applications_on_ready():
     bot.add_view(StaffAppPanelView())
     bot.add_view(HelperAppPanelView())
     bot.add_view(ApplicationReviewView())
+    bot.add_view(AppTicketCloseView())
     bot._app_views_added = True
     logger.info("Application panel views registered (persistent).")
 
