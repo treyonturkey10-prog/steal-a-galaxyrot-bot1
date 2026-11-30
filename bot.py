@@ -4368,6 +4368,11 @@ async def on_message(message):
             f"📌 **Command used**\nMember: {message.author} (`{message.author.id}`)"
             f"\nChannel: {message.channel.mention}\nCommand: `{safe_command}`"
         ))
+    # Feed TTS from the main message path (belt-and-suspenders with the listener)
+    try:
+        _tts_queue_message(message)
+    except Exception:
+        pass
     await bot.process_commands(message)
 
 
@@ -6948,9 +6953,9 @@ async def delete_sanction(ctx, *, args: str = ""):
 async def clear_messages(ctx, target_or_amount: str = None, amount: int = None):
     """Delete messages in the channel (Admin / Perm 3+ only).
     Supports:
-    - +clear <amount> (deletes the <amount> most recent messages)
-    - Reply to a user with +clear <amount> (deletes up to <amount> of their recent messages)
-    - +clear @user <amount> (deletes up to <amount> of that user's recent messages)
+    - +clear <amount> (1–10000; deletes in batches of 100 — Discord limit)
+    - Reply to a user with +clear <amount>
+    - +clear @user <amount>
     """
     target_member = None
     delete_count = None
@@ -6959,7 +6964,9 @@ async def clear_messages(ctx, target_or_amount: str = None, amount: int = None):
         try:
             target_member = await resolve_member_arg(ctx, target_or_amount)
         except commands.BadArgument:
-            return await ctx.send(f"Usage: `{PREFIX}clear <amount>` or reply to a member's message with `{PREFIX}clear <amount>`.")
+            return await ctx.send(
+                f"Usage: `{PREFIX}clear <amount>` or reply to a member's message with `{PREFIX}clear <amount>`."
+            )
         delete_count = amount
     elif target_or_amount is not None and amount is None:
         if target_or_amount.isdigit():
@@ -6974,62 +6981,106 @@ async def clear_messages(ctx, target_or_amount: str = None, amount: int = None):
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                     pass
         else:
-            return await ctx.send(f"Usage: `{PREFIX}clear <amount>` or reply to a member's message with `{PREFIX}clear <amount>`.")
+            return await ctx.send(
+                f"Usage: `{PREFIX}clear <amount>` or reply to a member's message with `{PREFIX}clear <amount>`."
+            )
 
     if delete_count is None:
-        return await ctx.send(f"Usage: `{PREFIX}clear <amount>` or reply to a member's message with `{PREFIX}clear <amount>`.")
-    if delete_count < 1 or delete_count > 100:
-        return await ctx.send("Please choose an amount between **1 and 100** messages.")
+        return await ctx.send(
+            f"Usage: `{PREFIX}clear <amount>` or reply to a member's message with `{PREFIX}clear <amount>`."
+        )
+    if delete_count < 1 or delete_count > 10000:
+        return await ctx.send("Please choose an amount between **1 and 10,000** messages.")
 
     cleared_message_ids.add(ctx.message.id)
+    status = None
+    try:
+        status = await ctx.send(
+            embed=build_galaxy_embed(
+                f"Clearing up to **{delete_count}** messages…",
+                title="GALAXY  /  CLEAR",
+                color=GALAXY_COLOR,
+            )
+        )
+    except Exception:
+        pass
 
     try:
         to_delete = []
+        # Scan enough history to find the requested amount
+        scan_limit = delete_count + 5 if target_member is None else min(delete_count * 20, 50000)
         if target_member is None:
-            async for msg in ctx.channel.history(limit=delete_count + 1):
+            async for msg in ctx.channel.history(limit=scan_limit):
                 if msg.id == ctx.message.id:
+                    continue
+                if status and msg.id == status.id:
                     continue
                 to_delete.append(msg)
                 if len(to_delete) >= delete_count:
                     break
         else:
-            async for msg in ctx.channel.history(limit=300):
+            async for msg in ctx.channel.history(limit=scan_limit):
                 if msg.id == ctx.message.id:
+                    continue
+                if status and msg.id == status.id:
                     continue
                 if msg.author.id == target_member.id:
                     to_delete.append(msg)
                     if len(to_delete) >= delete_count:
                         break
 
-        # include the command message itself so it disappears with the rest
+        # include the command message so it disappears with the rest
         to_delete.append(ctx.message)
         for m in to_delete:
             cleared_message_ids.add(m.id)
 
         now_utc = discord.utils.utcnow()
-        bulk_eligible = [m for m in to_delete if (now_utc - m.created_at).total_seconds() < 1209500]
-        older_msgs = [m for m in to_delete if (now_utc - m.created_at).total_seconds() >= 1209500]
+        # Discord bulk delete: max 100 msgs, all must be < 14 days old
+        FOURTEEN_DAYS = 14 * 24 * 3600
+        bulk_eligible = [m for m in to_delete if (now_utc - m.created_at).total_seconds() < FOURTEEN_DAYS]
+        older_msgs = [m for m in to_delete if (now_utc - m.created_at).total_seconds() >= FOURTEEN_DAYS]
 
         actual_deleted = 0
-        if len(bulk_eligible) >= 2:
-            await ctx.channel.delete_messages(bulk_eligible)
-            actual_deleted += len(bulk_eligible)
-        elif len(bulk_eligible) == 1:
-            await bulk_eligible[0].delete()
-            actual_deleted += 1
 
+        # Batch bulk deletes in chunks of 100 (Discord hard limit)
+        for i in range(0, len(bulk_eligible), 100):
+            chunk = bulk_eligible[i:i + 100]
+            if len(chunk) >= 2:
+                try:
+                    await ctx.channel.delete_messages(chunk)
+                    actual_deleted += len(chunk)
+                except discord.HTTPException as exc:
+                    logger.warning("Bulk delete chunk failed: %s", exc)
+                    # fall back to one-by-one for this chunk
+                    for m in chunk:
+                        try:
+                            await m.delete()
+                            actual_deleted += 1
+                        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                            pass
+            elif len(chunk) == 1:
+                try:
+                    await chunk[0].delete()
+                    actual_deleted += 1
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
+            # small pause between large batches to reduce rate limits
+            if i + 100 < len(bulk_eligible):
+                await asyncio.sleep(0.6)
+
+        # Older than 14 days must be deleted individually
         for old_msg in older_msgs:
             try:
                 await old_msg.delete()
                 actual_deleted += 1
+                await asyncio.sleep(0.35)
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 pass
 
-        # don't count the command message itself in the "deleted" number we log
-        if ctx.message in to_delete or ctx.message.id in {m.id for m in to_delete}:
+        # don't count the command message itself in the reported number
+        if any(m.id == ctx.message.id for m in to_delete):
             actual_deleted = max(0, actual_deleted - 1)
 
-        # only log it, no public "X messages deleted" spam in the channel
         log_lines = [
             "🧹 **Messages cleared**",
             f"Channel: {ctx.channel.mention}",
@@ -7039,11 +7090,29 @@ async def clear_messages(ctx, target_or_amount: str = None, amount: int = None):
         log_lines.append(f"Deleted: **{actual_deleted}**")
         log_lines.append(f"By: {ctx.author} (`{ctx.author.id}`)")
         asyncio.create_task(send_mod_log(ctx.guild, "\n".join(log_lines)))
+
+        if status:
+            try:
+                await status.edit(
+                    embed=build_galaxy_embed(
+                        f"Deleted **{actual_deleted}** message(s).",
+                        title="GALAXY  /  CLEAR",
+                        color=SUCCESS_COLOR,
+                    )
+                )
+                await status.delete(delay=6)
+            except Exception:
+                pass
     except discord.Forbidden:
         await ctx.send("I don’t have the **Manage Messages** permission needed to delete messages here.")
     except discord.HTTPException as exc:
         logger.warning("Clear command HTTP error in channel %s: %s", ctx.channel.id, exc)
-        await ctx.send("Discord prevented deleting some of those messages. Try again with a smaller amount.")
+        await ctx.send(
+            f"Discord blocked part of the clear (`{type(exc).__name__}`). "
+            "Some messages may remain — try again."
+        )
+
+
 
 def _staff_role_ids_for_lock():
     """Roles that should keep send access when a channel is locked."""
@@ -14595,8 +14664,8 @@ for (_word,) in db.execute("SELECT word FROM custom_blocked_words").fetchall():
 
 
 async def _purge_matching(ctx, amount, check, label):
-    if not 1 <= amount <= 100:
-        return await ctx.send("Please choose an amount between **1 and 100** messages.")
+    if not 1 <= amount <= 10000:
+        return await ctx.send("Please choose an amount between **1 and 10,000** messages.")
 
     def wanted(m):
         if m.id == ctx.message.id or m.pinned or not check(m):
@@ -14605,7 +14674,8 @@ async def _purge_matching(ctx, amount, check, label):
         return True
 
     try:
-        deleted = await ctx.channel.purge(limit=amount, check=wanted)
+        # purge() already batches internally, but keep a high limit for big cleans
+        deleted = await ctx.channel.purge(limit=amount, check=wanted, bulk=True)
     except discord.HTTPException:
         return await ctx.send("I couldn't delete messages. Check my Manage Messages permission.")
     await ctx.send(f"Deleted **{len(deleted)}** {label} from the last {amount} messages.", delete_after=8)
@@ -15434,6 +15504,7 @@ async def _tts_synthesize(text, path, settings):
     """Write MP3 to path. Prefer edge-tts; fall back to gTTS."""
     import importlib.util
     voice = settings.get("voice") or "en-US-JennyNeural"
+    errors = []
     # edge-tts
     if importlib.util.find_spec("edge_tts") is not None:
         try:
@@ -15442,26 +15513,34 @@ async def _tts_synthesize(text, path, settings):
             await communicate.save(path)
             if os.path.isfile(path) and os.path.getsize(path) > 64:
                 return "edge-tts"
-        except Exception:
-            logger.exception("edge-tts failed, trying gTTS")
+            errors.append("edge-tts wrote empty file")
+        except Exception as e:
+            logger.exception("edge-tts failed")
+            errors.append(f"edge-tts: {type(e).__name__}: {e}")
+    else:
+        errors.append("edge-tts not installed")
     # gTTS fallback
     if importlib.util.find_spec("gtts") is not None:
-        def _gtts():
-            from gtts import gTTS
-            gTTS(
-                text=text,
-                lang=settings.get("language", "en"),
-                tld=settings.get("tld", "us"),
-                slow=False,
-                timeout=20,
-            ).save(path)
-        await asyncio.to_thread(_gtts)
-        if os.path.isfile(path) and os.path.getsize(path) > 64:
-            return "gTTS"
-    raise RuntimeError(
-        "Could not generate speech. Install edge-tts (recommended) or gTTS, "
-        "and ensure the host can reach the internet."
-    )
+        try:
+            def _gtts():
+                from gtts import gTTS
+                gTTS(
+                    text=text,
+                    lang=settings.get("language", "en"),
+                    tld=settings.get("tld", "us"),
+                    slow=False,
+                    timeout=20,
+                ).save(path)
+            await asyncio.to_thread(_gtts)
+            if os.path.isfile(path) and os.path.getsize(path) > 64:
+                return "gTTS"
+            errors.append("gTTS wrote empty file")
+        except Exception as e:
+            logger.exception("gTTS failed")
+            errors.append(f"gTTS: {type(e).__name__}: {e}")
+    else:
+        errors.append("gTTS not installed")
+    raise RuntimeError(" | ".join(errors) if errors else "TTS engine failed")
 
 
 def _tts_make_source(path):
@@ -15573,9 +15652,20 @@ def _tts_voice_label(settings):
 
 
 def _tts_ensure_session(guild, channel_id):
-    if guild.id in _tts_sessions:
-        _tts_sessions[guild.id]["channel_id"] = channel_id
-        return _tts_sessions[guild.id]
+    session = _tts_sessions.get(guild.id)
+    if session:
+        session["channel_id"] = channel_id
+        task = session.get("task")
+        if task is None or task.done():
+            # Player died — restart it with the same queue
+            skip_event = session.get("skip") or asyncio.Event()
+            session["skip"] = skip_event
+            session["task"] = asyncio.create_task(
+                _tts_player(guild, session["queue"], skip_event),
+                name=f"tts-{guild.id}",
+            )
+            logger.warning("TTS player restarted for guild %s", guild.id)
+        return session
     queue = asyncio.Queue(maxsize=TTS_QUEUE_LIMIT)
     skip_event = asyncio.Event()
     task = asyncio.create_task(_tts_player(guild, queue, skip_event), name=f"tts-{guild.id}")
@@ -15630,7 +15720,7 @@ async def tts_join(member):
         try:
             if voice and voice.is_connected():
                 await voice.disconnect(force=True)
-            await channel.connect(timeout=30, reconnect=True, self_deaf=True)
+            await channel.connect(timeout=30, reconnect=True, self_deaf=False, self_mute=False)
         except Exception as error:
             logger.exception("TTS could not connect to voice")
             if guild.voice_client:
@@ -15641,13 +15731,23 @@ async def tts_join(member):
             return False, f"I couldn't connect to voice ({type(error).__name__}). Check the console."
 
     session = _tts_ensure_session(guild, channel.id)
-    # Prove audio works immediately
+    # Clear previous error and prove audio works
+    _tts_last_error.pop(guild.id, None)
     try:
         session["queue"].put_nowait("TTS connected.")
     except asyncio.QueueFull:
         pass
 
+    # Wait for the test line to play (or fail) so the user gets a real error
+    await asyncio.sleep(4.5)
+    err = _tts_last_error.get(guild.id)
     names = "on" if settings.get("say_names") else "off"
+    if err:
+        return True, (
+            f"✅ 🔊 Joined {channel.mention}, but **audio failed**: `{err[:180]}`\n"
+            f"Check host packages (`edge-tts`, `imageio-ffmpeg`) and console logs.\n"
+            f"Language: **{_tts_voice_label(settings)}** • `/tts status` for details."
+        )
     return True, (
         f"✅ 🔊 Joined {channel.mention}. I'll read everything sent in {channel.mention} out loud "
         f"(this voice channel's chat, and I'll follow if I get moved).\n"
