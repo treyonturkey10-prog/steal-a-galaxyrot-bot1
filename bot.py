@@ -2874,14 +2874,14 @@ async def filter_bad_content(message):
         )
         await _delete_and_alert_managers(message, "posted a Discord invite link")
         try:
-            where = "in this channel"
+            where = "here"
             if PARTNERSHIP_INVITE_CHANNEL_IDS:
                 ch_mentions = ", ".join(f"<#{cid}>" for cid in PARTNERSHIP_INVITE_CHANNEL_IDS)
-                where = f"here — staff can only post invites in {ch_mentions}"
+                where = f"here (only staff can, in {ch_mentions})"
             notice = discord.Embed(
                 title="GALAXY  /  LINK FILTER",
                 description=(
-                    f"{message.author.mention} Discord invite links (`discord.gg`) are not allowed {where}."
+                    f"{message.author.mention} you can't send Discord server links {where}."
                 ),
                 color=GALAXY_COLOR,
                 timestamp=discord.utils.utcnow(),
@@ -2953,7 +2953,7 @@ async def filter_bad_content(message):
         notice = discord.Embed(
             title="GALAXY  /  WORD FILTER",
             description=(
-                f"{message.author.mention} your message was flagged for a blacklisted word.\n"
+                f"{message.author.mention} you can't send blacklisted words here.\n"
                 f"{action_text}"
             ),
             color=STRIKE_ISSUED_COLOR,
@@ -3499,6 +3499,15 @@ async def on_message(message):
         if content.startswith(PREFIX) and message.author.id not in COMMAND_BANNED_USER_IDS:
             await bot.process_commands(message)
         return
+    # Only real commands from staff skip the filter, so "+word" can't dodge it.
+    is_staff_command = (
+        message.content.startswith(PREFIX)
+        and is_staff_member(message.author)
+        and (await bot.get_context(message)).command is not None
+    )
+    if not is_staff_command:
+        if await filter_bad_content(message):
+            return
     if message.author.id == GIVEAWAY_BOT_ID:
         # Winner / end message → auto-pay Galaxy Coins when the prize is coins
         try:
@@ -3621,17 +3630,6 @@ async def on_message(message):
                 await message.add_reaction("❌")
             except (discord.Forbidden, discord.NotFound, discord.HTTPException):
                 pass
-            return
-    # Never run content filtering against commands. This keeps command messages
-    # (including +sanctions) from being intercepted by the chat-content filter.
-    # Only real commands from staff skip the filter, so "+word" can't dodge it.
-    is_staff_command = (
-        message.content.startswith(PREFIX)
-        and is_staff_member(message.author)
-        and (await bot.get_context(message)).command is not None
-    )
-    if not is_staff_command:
-        if await filter_bad_content(message):
             return
     if bot.user and message.content.strip() in (f"<@{bot.user.id}>", f"<@!{bot.user.id}>"):
         mention_embed = discord.Embed(
