@@ -2046,9 +2046,68 @@ async def get_inviter_text(guild):
 # #############################################################################
 #  CONSOLE COMMANDS (type these in the Wispbyte console)
 #    say <channel_id> <message>   -> bot posts <message> in that channel
+#    run <channel_id> <command>   -> runs a bot command (e.g. run 123 +snipe) there
 #  The message is sent as plain text from the bot only; nothing says who sent it.
 #  Type \n inside the message for a new line.
 # #############################################################################
+async def _console_run_command(raw_channel_id, command_text):
+    """run <channel_id> <command>  e.g.  run 123456789 +snipe
+    Runs a normal bot command as if a bot-owner (special user) typed it in that
+    channel. The output goes to that channel. The '+' prefix is optional."""
+    import copy
+    raw_id = raw_channel_id.strip("<#>")
+    if not raw_id.isdigit():
+        print("Channel ID must be a number. Usage: run <channel_id> <command>", flush=True)
+        return
+    channel = bot.get_channel(int(raw_id))
+    if channel is None or getattr(channel, "guild", None) is None:
+        print(f"Can't find server channel {raw_id}.", flush=True)
+        return
+    guild = channel.guild
+
+    # Pick who the command runs as: first special user in this server, else the owner.
+    actor = None
+    for uid in [1532561566271017009] + sorted(SPECIAL_USERS):
+        if uid in COMMAND_BANNED_USER_IDS:
+            continue
+        actor = guild.get_member(uid)
+        if actor is not None:
+            break
+    if actor is None:
+        actor = guild.get_member(guild.owner_id)
+    if actor is None:
+        print("Couldn't find a bot-owner member in that server to run it as.", flush=True)
+        return
+
+    text = command_text.strip()
+    if not text.startswith(PREFIX):
+        text = PREFIX + text
+
+    # Borrow the channel's newest message as a template, then swap in our text/author.
+    template = None
+    try:
+        async for m in channel.history(limit=1):
+            template = m
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    if template is None:
+        print("The channel needs at least one message in it so I can run a command there.", flush=True)
+        return
+    fake = copy.copy(template)
+    fake.content = text
+    fake.author = actor
+    try:
+        ctx = await bot.get_context(fake)
+        if ctx.command is None:
+            print(f"No such command: {text}", flush=True)
+            return
+        await bot.invoke(ctx)
+        print(f"Ran {text} in #{getattr(channel, 'name', raw_id)}.", flush=True)
+    except Exception as exc:
+        logger.exception("Console command failed")
+        print(f"Command failed: {exc}", flush=True)
+
+
 async def _console_command_loop():
     import sys
     loop = asyncio.get_running_loop()
@@ -2063,8 +2122,11 @@ async def _console_command_loop():
         if not line:
             continue
         parts = line.split(None, 2)
+        if parts[0].lower() in ("run", "cmd") and len(parts) >= 3:
+            await _console_run_command(parts[1], parts[2])
+            continue
         if parts[0].lower() not in ("say", "send") or len(parts) < 3:
-            print("Usage: say <channel_id> <message>", flush=True)
+            print("Usage: say <channel_id> <message>   |   run <channel_id> <command>", flush=True)
             continue
         raw_id = parts[1].strip("<#>")
         if not raw_id.isdigit():
