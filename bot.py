@@ -2110,12 +2110,29 @@ async def _console_run_command(raw_channel_id, command_text):
 
 async def _console_command_loop():
     import sys
+    import threading
     loop = asyncio.get_running_loop()
-    while True:
+    queue = asyncio.Queue()
+
+    # Daemon thread: it must never keep the process alive, otherwise the host
+    # can't stop/restart the bot (a blocked non-daemon reader hangs shutdown).
+    def _reader():
         try:
-            line = await loop.run_in_executor(None, sys.stdin.readline)
+            while True:
+                text = sys.stdin.readline()
+                loop.call_soon_threadsafe(queue.put_nowait, text)
+                if text == "":
+                    return
         except Exception:
-            return
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, "")
+            except Exception:
+                pass
+
+    threading.Thread(target=_reader, daemon=True, name="console-input").start()
+
+    while True:
+        line = await queue.get()
         if line == "":          # stdin closed (no console attached)
             return
         line = line.strip()
