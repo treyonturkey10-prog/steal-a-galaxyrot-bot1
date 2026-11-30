@@ -459,7 +459,7 @@ bot = commands.Bot(
 BOT_STARTED_AT = time.time()
 
 # Users who can NEVER use any bot command (prefix or slash), regardless of roles/admin.
-COMMAND_BANNED_USER_IDS = {841710745897009212, 1244774065231761458, 1391635894045380619}
+COMMAND_BANNED_USER_IDS = {841710745897009212, 1244774065231761458}
 
 
 @bot.check
@@ -2043,8 +2043,58 @@ async def get_inviter_text(guild):
         return "Invite could not be determined (the bot may need Manage Server to inspect invites)."
 
 
+# #############################################################################
+#  CONSOLE COMMANDS (type these in the Wispbyte console)
+#    say <channel_id> <message>   -> bot posts <message> in that channel
+#  The message is sent as plain text from the bot only; nothing says who sent it.
+#  Type \n inside the message for a new line.
+# #############################################################################
+async def _console_command_loop():
+    import sys
+    loop = asyncio.get_running_loop()
+    while True:
+        try:
+            line = await loop.run_in_executor(None, sys.stdin.readline)
+        except Exception:
+            return
+        if line == "":          # stdin closed (no console attached)
+            return
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 2)
+        if parts[0].lower() not in ("say", "send") or len(parts) < 3:
+            print("Usage: say <channel_id> <message>", flush=True)
+            continue
+        raw_id = parts[1].strip("<#>")
+        if not raw_id.isdigit():
+            print("Channel ID must be a number. Usage: say <channel_id> <message>", flush=True)
+            continue
+        text = parts[2].replace("\\n", "\n")
+        channel = bot.get_channel(int(raw_id))
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(int(raw_id))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                channel = None
+        if channel is None or not hasattr(channel, "send"):
+            print(f"Can't find or access channel {raw_id}.", flush=True)
+            continue
+        try:
+            await channel.send(
+                text[:2000],
+                allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False),
+            )
+            print(f"Sent to #{getattr(channel, 'name', raw_id)}.", flush=True)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            print(f"Couldn't send: {exc}", flush=True)
+
+
 @bot.event
 async def on_ready():
+    if not getattr(bot, "_console_loop_started", False):
+        bot._console_loop_started = True
+        asyncio.create_task(_console_command_loop())
     # Staff strikes expire automatically 15 days after they were issued.
     db.execute(
         f"DELETE FROM staff_strikes WHERE datetime(created_at) <= datetime('now', '-{STAFF_STRIKE_EXPIRE_DAYS} days')"
@@ -4971,10 +5021,27 @@ async def antiraid(ctx, action: str = "status"):
         await ctx.send("Usage: `+antiraid on`, `+antiraid off`, or `+antiraid status`.")
 
 
+def can_warn_target(ctx, member):
+    """+warn only needs the database, so the BOT's role position never matters.
+    Normal staff can't warn anyone at/above their own role. Co Owners may warn
+    people above them, except Main Founders. Main Founders can warn anyone."""
+    if ctx.author.id in SPECIAL_USERS or ctx.author.id == ctx.guild.owner_id:
+        return True
+    if member.id == ctx.author.id:
+        return False
+    author_roles = member_role_ids(ctx.author)
+    target_roles = member_role_ids(member)
+    if ROLE_IDS["main_founder"] in author_roles:
+        return True
+    if ROLE_IDS["co_owner"] in author_roles:
+        return ROLE_IDS["main_founder"] not in target_roles
+    return can_moderate_target(ctx, member)
+
+
 @bot.command()
 @require_perm1()
 async def warn(ctx, member: FlexibleMember, *, reason="No reason provided"):
-    if not can_moderate_target(ctx, member):
+    if not can_warn_target(ctx, member):
         return await ctx.send("You can’t warn that member because of role hierarchy.")
     db.execute(
         "INSERT INTO warnings(guild_id,user_id,moderator_id,reason) VALUES(?,?,?,?)",
