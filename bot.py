@@ -10293,6 +10293,10 @@ async def _replied_member(message):
         return None
 
 
+# DRC, Senior DRC and Head Director may also use the typed "give" / "take" phrases.
+NATURAL_ROLE_EXTRA_IDS = {ROLE_IDS["drc"], ROLE_IDS["senior_drc"], ROLE_IDS["head_director"]}
+
+
 async def _natural_give_listener(message):
     if message.guild is None or message.author.bot:
         return
@@ -10312,6 +10316,7 @@ async def _natural_give_listener(message):
         author.id in SPECIAL_USERS
         or author.id == message.guild.owner_id
         or has_staff_rank(author, 6)
+        or has_any_role(author, NATURAL_ROLE_EXTRA_IDS)
     ):
         return
 
@@ -10435,6 +10440,7 @@ async def _natural_take_listener(message):
         author.id in SPECIAL_USERS
         or author.id == message.guild.owner_id
         or has_staff_rank(author, 6)
+        or has_any_role(author, NATURAL_ROLE_EXTRA_IDS)
     ):
         return
 
