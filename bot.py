@@ -2096,6 +2096,12 @@ async def _console_run_command(raw_channel_id, command_text):
     fake = copy.copy(template)
     fake.content = text
     fake.author = actor
+    # Don't inherit the template message's reply, files or pings.
+    fake.reference = None
+    fake.attachments = []
+    mentioned = [guild.get_member(int(i)) for i in re.findall(r"<@!?(\d+)>", text)]
+    fake.mentions = [m for m in mentioned if m is not None]
+    fake.role_mentions = []
     try:
         ctx = await bot.get_context(fake)
         if ctx.command is None:
