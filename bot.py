@@ -5,6 +5,7 @@ import sqlite3
 import asyncio
 import random
 import re
+import signal
 import logging
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -2145,6 +2146,9 @@ async def _console_command_loop():
         line = line.strip()
         if not line:
             continue
+        # Some hosts stop a server by typing into the console instead of signalling.
+        if line.lower() in ("stop", "^c", "\x03"):
+            _exit_now()
         parts = line.split(None, 2)
         if parts[0].lower() in ("run", "cmd") and len(parts) >= 3:
             await _console_run_command(parts[1], parts[2])
@@ -13713,5 +13717,14 @@ if not TOKEN:
         "Galaxy Bot cannot start: no bot token found. "
         "Set DISCORD_TOKEN in your host environment variables or in a .env file, then restart."
     )
+
+# Exit right away when the host says stop/restart, so it can't hang on "Stopping".
+def _exit_now(*_):
+    print("Stop requested, shutting down.", flush=True)
+    os._exit(0)  # saved (committed) data is already on disk
+
+
+signal.signal(signal.SIGINT, _exit_now)
+signal.signal(signal.SIGTERM, _exit_now)
 
 bot.run(TOKEN)
