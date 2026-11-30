@@ -142,7 +142,7 @@ MEMBER_ALLOWED_COMMANDS = {
     "daily", "gamble", "coinflip", "cf", "slots", "dice", "roll", "givecoins", "paycoins",
     "tipcoins", "tradecoins", "trade", "avatar", "userinfo", "whois", "riddle",
     "snipe", "editsnipe", "poll", "remind", "remindme", "botinfo", "uptime",
-    "membercount", "mc", "help", "ping",
+    "membercount", "mc", "help", "ping", "report",
     "poker", "pokerduel", "1v1",
     "deposit", "dep", "withdraw", "with", "rob",
 }
@@ -161,10 +161,10 @@ BLACKLISTED_WORDS = [
     "neck yourself", "end yourself",
 ]
 
-# Only discord.gg invite URLs are blocked. Other Discord domains, .gift links,
+# Only Discord server invite URLs are blocked. Other Discord links, .gift links,
 # GIF links, image links, and ordinary URLs are not matched by this filter.
 DISCORD_GG_INVITE_PATTERN = re.compile(
-    r"(?i)(?<![\w.-])(?:https?://)?(?:www\.)?discord\.gg/[A-Za-z0-9-]+(?:\?[^\s]*)?"
+    r"(?i)(?<![\w.-])(?:https?://)?(?:www\.|ptb\.|canary\.)?(?:discord\.gg|discord(?:app)?\.com/invite)/[A-Za-z0-9-]+(?:\?[^\s]*)?"
 )
 # Staff (any role from +perms / the staff ladder) may post discord.gg invites
 # ONLY in these channels. Everywhere else invites are blocked for everyone.
@@ -173,7 +173,7 @@ PARTNERSHIP_INVITE_CHANNEL_IDS = {
 }
 
 # Blacklisted-word escalation is counted over a rolling 30-day period.
-# Messages are never deleted; 1-3: warn; 4: 30m; 5: 1h; 6: 6h; 7: 12h; 8+: 24h.
+# Flagged messages are deleted and the Manager Team is pinged. 1-3: warn; 4: 30m; 5: 1h; 6: 6h; 7: 12h; 8+: 24h.
 WORD_TIMEOUT_MINUTES = {4: 30, 5: 60, 6: 360, 7: 720}
 WORD_STRIKE_WINDOW_DAYS = 30
 
@@ -528,7 +528,13 @@ def _sqlite_coin_total(path):
             ).fetchone()
             if not row:
                 return 0
-            total = _safe_coin_totals(conn, "WHERE balance > 0")[1]
+            # Count bank coins too, so a database where everything is banked
+            # is never mistaken for empty and overwritten by an older copy.
+            columns = [c[1] for c in conn.execute("PRAGMA table_info(galaxy_coins)")]
+            if "bank" in columns:
+                total = _safe_coin_totals(conn, "WHERE balance > 0 OR bank > 0", include_bank=True)[1]
+            else:
+                total = _safe_coin_totals(conn, "WHERE balance > 0")[1]
             return int(total or 0)
         finally:
             conn.close()
@@ -2048,18 +2054,18 @@ async def get_inviter_text(guild):
 # #############################################################################
 #  CONSOLE COMMANDS (type these in the Wispbyte console)
 #    say <channel_id> <message>   -> bot posts <message> in that channel
-#    run <channel_id> <command>   -> runs a bot command (e.g. run 123 +snipe) there
+#    <channel_id> +<command>      -> runs a bot command (e.g. 123 +snipe) there
 #  The message is sent as plain text from the bot only; nothing says who sent it.
 #  Type \n inside the message for a new line.
 # #############################################################################
 async def _console_run_command(raw_channel_id, command_text):
-    """run <channel_id> <command>  e.g.  run 123456789 +snipe
+    """<channel_id> +<command>  e.g.  123456789 +snipe
     Runs a normal bot command as if a bot-owner (special user) typed it in that
     channel. The output goes to that channel. The '+' prefix is optional."""
     import copy
     raw_id = raw_channel_id.strip("<#>")
     if not raw_id.isdigit():
-        print("Channel ID must be a number. Usage: run <channel_id> <command>", flush=True)
+        print("Channel ID must be a number. Usage: <channel_id> +<command>", flush=True)
         return
     channel = bot.get_channel(int(raw_id))
     if channel is None or getattr(channel, "guild", None) is None:
@@ -2150,11 +2156,12 @@ async def _console_command_loop():
         if line.lower() in ("stop", "^c", "\x03"):
             _exit_now()
         parts = line.split(None, 2)
-        if parts[0].lower() in ("run", "cmd") and len(parts) >= 3:
-            await _console_run_command(parts[1], parts[2])
+        first = line.split(None, 1)
+        if len(first) == 2 and first[0].strip("<#>").isdigit() and first[1].startswith(PREFIX):
+            await _console_run_command(first[0], first[1])
             continue
         if parts[0].lower() not in ("say", "send") or len(parts) < 3:
-            print("Usage: say <channel_id> <message>   |   run <channel_id> <command>", flush=True)
+            print("Usage: say <channel_id> <message>   |   <channel_id> +<command>", flush=True)
             continue
         raw_id = parts[1].strip("<#>")
         if not raw_id.isdigit():
@@ -2804,8 +2811,42 @@ def _can_post_invite_links(member, channel_id):
     )
 
 
+async def _delete_and_alert_managers(message, reason):
+    """Delete a flagged message, then ping the Manager Team in the same channel."""
+    # Keep deleted slurs/invites out of +snipe.
+    cleared_message_ids.add(message.id)
+    try:
+        await message.delete()
+        outcome = "The message was deleted."
+    except discord.NotFound:
+        outcome = "The message was already deleted."
+    except discord.HTTPException:
+        cleared_message_ids.discard(message.id)
+        outcome = "I **couldn't delete** the message. Check my Manage Messages permission."
+        logger.exception("Could not delete flagged message %s", message.id)
+    alert = discord.Embed(
+        title="GALAXY  /  MANAGER ALERT",
+        description=(
+            f"{message.author.mention} (`{message.author.id}`) {reason} "
+            f"in {message.channel.mention}.\n{outcome}"
+        ),
+        color=ERROR_COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    try:
+        await message.channel.send(
+            content=f"<@&{MANAGER_TEAM_ROLE_ID}>",
+            embed=alert,
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, users=False, roles=[discord.Object(id=MANAGER_TEAM_ROLE_ID)]
+            ),
+        )
+    except discord.HTTPException:
+        logger.exception("Could not alert the Manager Team in channel %s", message.channel.id)
+
+
 async def filter_bad_content(message):
-    """Flag blocked content without deleting messages; record strikes and log."""
+    """Delete blocked content, alert managers, record strikes and log."""
     if not message.guild or message.author.bot or not (message.content or "").strip():
         return False
 
@@ -2831,6 +2872,7 @@ async def filter_bad_content(message):
             "Blacklisted Link", "Discord invite links are not allowed",
             details=f"Matched: {link_match.group(0)} | Original message: {content}",
         )
+        await _delete_and_alert_managers(message, "posted a Discord invite link")
         try:
             where = "in this channel"
             if PARTNERSHIP_INVITE_CHANNEL_IDS:
@@ -2870,7 +2912,7 @@ async def filter_bad_content(message):
     if not matched:
         return False
 
-    # Messages are never deleted by this bot. The violation is recorded and handled without deletion.
+    await _delete_and_alert_managers(message, "used a blacklisted word")
 
     db.execute(
         "INSERT INTO blacklisted_word_strikes(guild_id,user_id,matched_word,message_content) VALUES(?,?,?,?)",
@@ -2912,7 +2954,7 @@ async def filter_bad_content(message):
             title="GALAXY  /  WORD FILTER",
             description=(
                 f"{message.author.mention} your message was flagged for a blacklisted word.\n"
-                f"The message was not deleted. {action_text}"
+                f"{action_text}"
             ),
             color=STRIKE_ISSUED_COLOR,
             timestamp=discord.utils.utcnow(),
@@ -3582,7 +3624,13 @@ async def on_message(message):
             return
     # Never run content filtering against commands. This keeps command messages
     # (including +sanctions) from being intercepted by the chat-content filter.
-    if not message.content.startswith(PREFIX):
+    # Only real commands from staff skip the filter, so "+word" can't dodge it.
+    is_staff_command = (
+        message.content.startswith(PREFIX)
+        and is_staff_member(message.author)
+        and (await bot.get_context(message)).command is not None
+    )
+    if not is_staff_command:
         if await filter_bad_content(message):
             return
     if bot.user and message.content.strip() in (f"<@{bot.user.id}>", f"<@!{bot.user.id}>"):
@@ -3707,6 +3755,8 @@ async def on_message_delete(message):
 async def on_message_edit(before, after):
     """Track the latest text edit per channel for +editsnipe."""
     if after.author.bot or not after.guild:
+        return
+    if before.content != after.content and await filter_bad_content(after):
         return
     remember_edited_message(before, after)
     try:
@@ -4240,13 +4290,29 @@ async def galaxy_leaderboard_scheduler():
             ).fetchone()
             msg_id = int(row[0]) if row and row[0] else None
             sent_or_edited = False
-            if msg_id:
-                try:
-                    existing = await channel.fetch_message(msg_id)
+            try:
+                existing = None
+                if msg_id:
+                    try:
+                        existing = await channel.fetch_message(msg_id)
+                    except discord.NotFound:
+                        existing = None
+                if existing is None:
+                    existing = await _find_own_panel(channel, embed.title)
+                    if existing is not None:
+                        db.execute(
+                            "INSERT INTO galaxy_meta(guild_id, leaderboard_message_id) VALUES(?, ?) "
+                            "ON CONFLICT(guild_id) DO UPDATE SET leaderboard_message_id=excluded.leaderboard_message_id",
+                            (guild.id, existing.id),
+                        )
+                        db.commit()
+                if existing is not None:
                     await existing.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
                     sent_or_edited = True
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    sent_or_edited = False
+            except discord.HTTPException:
+                # Try again next round instead of posting a duplicate.
+                logger.exception("Could not update coin leaderboard in guild %s", guild.id)
+                continue
             if not sent_or_edited:
                 try:
                     coin_file = galaxy_coin_icon_file()
@@ -11827,6 +11893,14 @@ def _set_staff_guidelines_message_id(guild_id, message_id):
     db.commit()
 
 
+async def _find_own_panel(channel, title):
+    """Newest panel with this title that the bot already posted, or None."""
+    async for message in channel.history(limit=200):
+        if message.author.id == bot.user.id and message.embeds and message.embeds[0].title == title:
+            return message
+    return None
+
+
 async def ensure_staff_guidelines_panel(guild, *, force_ping=False):
     """Post the staff guidelines panel once, or edit the existing message in place.
 
@@ -11860,8 +11934,24 @@ async def ensure_staff_guidelines_panel(guild, *, force_ping=False):
             await msg.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
             logger.info("Staff guidelines panel updated in place (message %s)", existing_id)
             return msg
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            logger.info("Stored staff guidelines message %s missing; will post a new one", existing_id)
+        except discord.NotFound:
+            logger.info("Stored staff guidelines message %s was deleted or moved", existing_id)
+        except discord.HTTPException:
+            # A temporary error is not a missing panel, so don't post another one.
+            logger.exception("Could not update staff guidelines panel; not reposting")
+            return None
+
+    # The saved ID can be lost (new server or database), so look in the channel first.
+    if not force_ping:
+        try:
+            msg = await _find_own_panel(channel, embed.title)
+            if msg is not None:
+                _set_staff_guidelines_message_id(guild.id, msg.id)
+                await msg.edit(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                return msg
+        except discord.HTTPException:
+            logger.exception("Could not check for an existing staff guidelines panel; not posting")
+            return None
 
     ping = f"<@&{STAFF_GUIDELINES_PING_ROLE_ID}>"
     allowed = discord.AllowedMentions(roles=[discord.Object(id=STAFF_GUIDELINES_PING_ROLE_ID)])
@@ -13710,6 +13800,268 @@ async def _applications_on_ready():
 
 
 bot.add_listener(_applications_on_ready, "on_ready")
+
+
+# #############################################################################
+#  EXTRA MODERATION COMMANDS
+# #############################################################################
+MANAGER_ALERT_PING = discord.AllowedMentions(
+    everyone=False, users=False, roles=[discord.Object(id=1568324149791694878)]
+)
+
+db.execute("CREATE TABLE IF NOT EXISTS custom_blocked_words (word TEXT PRIMARY KEY)")
+db.execute("""CREATE TABLE IF NOT EXISTS lockdown_channels (
+    guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, previous INTEGER,
+    PRIMARY KEY (guild_id, channel_id)
+)""")
+db.commit()
+for (_word,) in db.execute("SELECT word FROM custom_blocked_words").fetchall():
+    if _word not in BLACKLISTED_WORDS:
+        BLACKLISTED_WORDS.append(_word)
+
+
+async def _purge_matching(ctx, amount, check, label):
+    if not 1 <= amount <= 100:
+        return await ctx.send("Please choose an amount between **1 and 100** messages.")
+
+    def wanted(m):
+        if m.id == ctx.message.id or m.pinned or not check(m):
+            return False
+        cleared_message_ids.add(m.id)
+        return True
+
+    try:
+        deleted = await ctx.channel.purge(limit=amount, check=wanted)
+    except discord.HTTPException:
+        return await ctx.send("I couldn't delete messages. Check my Manage Messages permission.")
+    await ctx.send(f"Deleted **{len(deleted)}** {label} from the last {amount} messages.", delete_after=8)
+
+
+@bot.command(name="purgebots")
+@commands.guild_only()
+@require_admin_actions()
+async def purge_bots(ctx, amount: int = 50):
+    await _purge_matching(ctx, amount, lambda m: m.author.bot, "bot messages")
+
+
+@bot.command(name="purgelinks")
+@commands.guild_only()
+@require_admin_actions()
+async def purge_links(ctx, amount: int = 50):
+    await _purge_matching(ctx, amount, lambda m: re.search(r"https?://|discord\.gg/", m.content, re.I), "link messages")
+
+
+@bot.command(name="purgefiles")
+@commands.guild_only()
+@require_admin_actions()
+async def purge_files(ctx, amount: int = 50):
+    await _purge_matching(ctx, amount, lambda m: bool(m.attachments), "file messages")
+
+
+@bot.command(name="purgecontains")
+@commands.guild_only()
+@require_admin_actions()
+async def purge_contains(ctx, *, text: str):
+    await _purge_matching(ctx, 100, lambda m: text.casefold() in m.content.casefold(), "matching messages")
+
+
+async def _pin_replied(ctx, pin):
+    ref = ctx.message.reference
+    if not ref or not ref.message_id:
+        return await ctx.send("Reply to the message you want to pin or unpin.")
+    try:
+        message = await ctx.channel.fetch_message(ref.message_id)
+        if pin:
+            await message.pin(reason=f"By {ctx.author}")
+        else:
+            await message.unpin(reason=f"By {ctx.author}")
+    except discord.HTTPException:
+        return await ctx.send("I couldn't do that. Check my pin permission.")
+    await ctx.send("Message pinned." if pin else "Message unpinned.")
+
+
+@bot.command(name="pin")
+@commands.guild_only()
+@require_perm1()
+async def pin_cmd(ctx):
+    await _pin_replied(ctx, True)
+
+
+@bot.command(name="unpin")
+@commands.guild_only()
+@require_perm1()
+async def unpin_cmd(ctx):
+    await _pin_replied(ctx, False)
+
+
+@bot.command(name="lockdown")
+@commands.guild_only()
+@require_founder_or_coowner()
+async def lockdown_cmd(ctx):
+    """Lock every public text channel. +unlockdown restores them."""
+    everyone = ctx.guild.default_role
+    count = failed = 0
+    for channel in ctx.guild.text_channels:
+        overwrite = channel.overwrites_for(everyone)
+        # Leave hidden and already-locked channels alone.
+        if overwrite.view_channel is False or overwrite.send_messages is False:
+            continue
+        previous = None if overwrite.send_messages is None else 1
+        overwrite.send_messages = False
+        try:
+            await channel.set_permissions(everyone, overwrite=overwrite, reason=f"Lockdown by {ctx.author}")
+        except discord.HTTPException:
+            failed += 1
+            continue
+        db.execute("INSERT OR REPLACE INTO lockdown_channels VALUES(?,?,?)", (ctx.guild.id, channel.id, previous))
+        db.commit()
+        count += 1
+    await ctx.send(f"Lockdown on: **{count}** channels locked, {failed} failed. Use `{PREFIX}unlockdown` to undo.")
+
+
+@bot.command(name="unlockdown")
+@commands.guild_only()
+@require_founder_or_coowner()
+async def unlockdown_cmd(ctx):
+    everyone = ctx.guild.default_role
+    count = failed = 0
+    rows = db.execute(
+        "SELECT channel_id, previous FROM lockdown_channels WHERE guild_id=?", (ctx.guild.id,)
+    ).fetchall()
+    for channel_id, previous in rows:
+        channel = ctx.guild.get_channel(channel_id)
+        if channel is not None:
+            overwrite = channel.overwrites_for(everyone)
+            overwrite.send_messages = None if previous is None else bool(previous)
+            try:
+                await channel.set_permissions(everyone, overwrite=overwrite, reason=f"Unlockdown by {ctx.author}")
+                count += 1
+            except discord.HTTPException:
+                failed += 1
+                continue
+        db.execute("DELETE FROM lockdown_channels WHERE guild_id=? AND channel_id=?", (ctx.guild.id, channel_id))
+        db.commit()
+    await ctx.send(f"Lockdown off: **{count}** channels restored, {failed} failed.")
+
+
+@bot.command(name="addword")
+@commands.guild_only()
+@require_staff_strike_access()
+async def add_word(ctx, *, word: str):
+    word = word.strip().strip("|").lower()
+    if not word or len(word) > 60:
+        return await ctx.send("Give a word or phrase of up to 60 characters.")
+    if word in BLACKLISTED_WORDS:
+        return await ctx.send("That is already blocked.")
+    db.execute("INSERT OR IGNORE INTO custom_blocked_words VALUES(?)", (word,))
+    db.commit()
+    BLACKLISTED_WORDS.append(word)
+    await ctx.send("Added to the blocked words.")
+
+
+@bot.command(name="removeword")
+@commands.guild_only()
+@require_staff_strike_access()
+async def remove_word(ctx, *, word: str):
+    word = word.strip().strip("|").lower()
+    if not db.execute("DELETE FROM custom_blocked_words WHERE word=?", (word,)).rowcount:
+        return await ctx.send(f"Only words added with `{PREFIX}addword` can be removed this way.")
+    db.commit()
+    if word in BLACKLISTED_WORDS:
+        BLACKLISTED_WORDS.remove(word)
+    await ctx.send("Removed from the blocked words.")
+
+
+@bot.command(name="report")
+@commands.guild_only()
+@commands.cooldown(1, 120, commands.BucketType.user)
+async def report_cmd(ctx, member: FlexibleMember, *, reason: str):
+    """Anyone can report a member to the Manager Team. +report @user reason"""
+    safe = discord.utils.escape_mentions(reason)[:1000]
+    embed = discord.Embed(
+        title="GALAXY  /  REPORT",
+        description=(
+            f"{ctx.author.mention} reported {member.mention} in {ctx.channel.mention}.\n"
+            f"**Reason:** {safe}\n[Jump to report]({ctx.message.jump_url})"
+        ),
+        color=WARN_COLOR,
+    )
+    await ctx.send(content="<@&1568324149791694878>", embed=embed, allowed_mentions=MANAGER_ALERT_PING)
+
+
+@bot.command(name="newmembers")
+@commands.guild_only()
+@require_perm1()
+async def new_members(ctx):
+    members = sorted((m for m in ctx.guild.members if m.joined_at), key=lambda m: m.joined_at, reverse=True)[:10]
+    lines = [f"{m.mention} joined <t:{int(m.joined_at.timestamp())}:R>" for m in members]
+    await ctx.send("\n".join(lines) or "No members found.")
+
+
+@bot.command(name="vcmoveall")
+@commands.guild_only()
+@require_admin_actions()
+async def vc_move_all(ctx, source: discord.VoiceChannel, destination: discord.VoiceChannel):
+    moved = 0
+    for member in list(source.members):
+        try:
+            await member.move_to(destination, reason=f"By {ctx.author}")
+            moved += 1
+        except discord.HTTPException:
+            pass
+    await ctx.send(f"Moved **{moved}** members to {destination.mention}.")
+
+
+@bot.command(name="resetnick")
+@commands.guild_only()
+@require_perm1()
+async def reset_nick(ctx, member: FlexibleMember):
+    if not can_moderate_target(ctx, member):
+        return await ctx.send("You can't change that member's nickname.")
+    try:
+        await member.edit(nick=None, reason=f"By {ctx.author}")
+    except discord.HTTPException:
+        return await ctx.send("I couldn't reset that nickname. Check my role position.")
+    await ctx.send(f"Reset the nickname for {member.mention}.")
+
+
+async def _edit_thread(ctx, **changes):
+    if not isinstance(ctx.channel, discord.Thread):
+        return await ctx.send("Use this inside a thread.")
+    try:
+        await ctx.send("Done.")
+        await ctx.channel.edit(**changes, reason=f"By {ctx.author}")
+    except discord.HTTPException:
+        await ctx.send("I couldn't change this thread. Check my Manage Threads permission.")
+
+
+@bot.command(name="lockthread")
+@commands.guild_only()
+@require_perm1()
+async def lock_thread(ctx):
+    await _edit_thread(ctx, locked=True)
+
+
+@bot.command(name="archivethread")
+@commands.guild_only()
+@require_perm1()
+async def archive_thread(ctx):
+    await _edit_thread(ctx, archived=True)
+
+
+@bot.command(name="modhelp")
+@commands.guild_only()
+@require_perm1()
+async def mod_help(ctx):
+    p = PREFIX
+    await ctx.send(
+        f"**Cleanup:** `{p}purgebots` `{p}purgelinks` `{p}purgefiles` `{p}purgecontains <text>`\n"
+        f"**Channels:** `{p}pin` `{p}unpin` (reply) `{p}lockthread` `{p}archivethread`\n"
+        f"**Server:** `{p}lockdown` `{p}unlockdown`\n"
+        f"**Members:** `{p}newmembers` `{p}resetnick @user` `{p}vcmoveall <from> <to>`\n"
+        f"**Word filter:** `{p}addword <word>` `{p}removeword <word>`\n"
+        f"**Everyone:** `{p}report @user <reason>`"
+    )
 
 
 if not TOKEN:
