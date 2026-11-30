@@ -15317,10 +15317,9 @@ TTS_DEFAULTS = {
     "bot_ignore": True,
     "skip_emoji": True,
     "require_voice": False,
-    "text_channel_id": None,  # if set, also read this text channel
+    "text_channel_id": None,
     "max_repeated": 3,
 }
-# Common gTTS language + accent (tld) pairs used by /tts language and /tts voices
 TTS_VOICES = {
     "en-us": ("en", "us", "English (US)"),
     "en-uk": ("en", "co.uk", "English (UK)"),
@@ -15353,7 +15352,7 @@ TTS_VOICES = {
     "fi": ("fi", "fi", "Finnish"),
 }
 
-_tts_sessions = {}  # guild_id -> {"queue", "task", "skip": Event}
+_tts_sessions = {}  # guild_id -> {"queue", "task", "skip": Event, "channel_id": int}
 _tts_settings = {}  # guild_id -> settings dict
 _tts_nicks = {}  # (guild_id, user_id) -> spoken name
 
@@ -15394,7 +15393,6 @@ def tts_spoken_name(guild_id, member):
 def tts_limit_repeats(text, max_rep):
     if max_rep is None or max_rep <= 0:
         return text
-    # Collapse runs of the same character longer than max_rep
     out = []
     prev = None
     count = 0
@@ -15413,6 +15411,8 @@ def tts_limit_repeats(text, max_rep):
 def tts_clean_text(text, settings=None):
     """What should be spoken for a chat message, or "" to stay quiet."""
     settings = settings or TTS_DEFAULTS
+    if not text:
+        return ""
     if DISCORD_GG_INVITE_PATTERN.search(text) or any(
         contains_blocked_phrase(text, word) for word in BLACKLISTED_WORDS
     ):
@@ -15423,7 +15423,6 @@ def tts_clean_text(text, settings=None):
     text = re.sub(r"<@&(\d+)>", " role ", text)
     text = re.sub(r"<#(\d+)>", " channel ", text)
     if settings.get("skip_emoji"):
-        # Strip most unicode emoji / symbols
         text = re.sub(
             r"[\U0001F300-\U0001FAFF\U00002700-\U000027BF\U0001F1E0-\U0001F1FF]+",
             " ",
@@ -15437,7 +15436,20 @@ def tts_clean_text(text, settings=None):
 
 def _tts_make_file(text, path, language="en", tld="us"):
     from gtts import gTTS
-    gTTS(text, lang=language, tld=tld, timeout=15).save(path)
+    # gTTS talks to Google; needs outbound HTTPS on the host
+    gTTS(text=text, lang=language, tld=tld, slow=False, timeout=20).save(path)
+
+
+def _tts_make_source(path):
+    """Build an audio source. Prefer Opus; fall back to PCM if needed."""
+    exe = tts_ffmpeg_path()
+    before = "-nostdin"
+    options = "-vn"
+    try:
+        return discord.FFmpegOpusAudio(path, executable=exe, before_options=before, options=options)
+    except Exception:
+        logger.exception("FFmpegOpusAudio failed, trying PCM")
+        return discord.FFmpegPCMAudio(path, executable=exe, before_options=before, options=options)
 
 
 async def _tts_player(guild, queue, skip_event):
@@ -15445,8 +15457,15 @@ async def _tts_player(guild, queue, skip_event):
     loop = asyncio.get_running_loop()
     while True:
         text = await queue.get()
+        # Wait briefly if voice dropped mid-queue (e.g. move) instead of dropping the line
         voice = guild.voice_client
+        waited = 0
+        while (voice is None or not voice.is_connected()) and waited < 10:
+            await asyncio.sleep(0.5)
+            waited += 0.5
+            voice = guild.voice_client
         if voice is None or not voice.is_connected():
+            logger.warning("TTS dropped line (not connected): %s", text[:80])
             continue
         settings = tts_get_settings(guild.id)
         handle, path = tempfile.mkstemp(suffix=".mp3")
@@ -15459,6 +15478,9 @@ async def _tts_player(guild, queue, skip_event):
                 settings.get("language", "en"),
                 settings.get("tld", "us"),
             )
+            if not os.path.isfile(path) or os.path.getsize(path) < 32:
+                logger.error("TTS audio file empty for: %s", text[:80])
+                continue
             done = asyncio.Event()
             skip_event.clear()
 
@@ -15467,25 +15489,38 @@ async def _tts_player(guild, queue, skip_event):
                     logger.error("TTS playback error: %s", error)
                 loop.call_soon_threadsafe(done.set)
 
-            source = discord.FFmpegOpusAudio(path, executable=tts_ffmpeg_path())
+            # Stop anything already playing so the new line starts cleanly
+            if voice.is_playing():
+                voice.stop()
+                await asyncio.sleep(0.15)
+
+            source = _tts_make_source(path)
             voice.play(source, after=finished)
+            logger.info("TTS playing in guild %s: %s", guild.id, text[:80])
+
             # Wait until finished or skip requested
             while not done.is_set():
                 try:
-                    await asyncio.wait_for(skip_event.wait(), timeout=0.25)
+                    await asyncio.wait_for(skip_event.wait(), timeout=0.2)
                     if voice.is_playing():
                         voice.stop()
                     skip_event.clear()
                     break
                 except asyncio.TimeoutError:
                     continue
-            await asyncio.wait_for(done.wait(), timeout=5)
+            try:
+                await asyncio.wait_for(done.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("TTS could not read a message")
-            if voice and voice.is_playing():
-                voice.stop()
+            logger.exception("TTS could not read a message: %s", text[:80])
+            try:
+                if voice and voice.is_playing():
+                    voice.stop()
+            except Exception:
+                pass
         finally:
             try:
                 os.remove(path)
@@ -15496,16 +15531,30 @@ async def _tts_player(guild, queue, skip_event):
 def _tts_end_session(guild_id):
     session = _tts_sessions.pop(guild_id, None)
     if session:
-        session["task"].cancel()
-        session["skip"].set()
+        try:
+            session["skip"].set()
+        except Exception:
+            pass
+        try:
+            session["task"].cancel()
+        except Exception:
+            pass
 
 
 def _tts_can_use(member, settings):
-    """Whether this member is allowed to have their messages read / use TTS."""
     role_id = settings.get("required_role_id")
     if role_id is None:
         return True
     return any(r.id == role_id for r in getattr(member, "roles", []))
+
+
+def _tts_voice_label(settings):
+    lang = settings.get("language", "en")
+    tld = settings.get("tld", "us")
+    for key, (l, t, label) in TTS_VOICES.items():
+        if l == lang and t == tld:
+            return label
+    return f"{lang}/{tld}"
 
 
 async def tts_join(member):
@@ -15523,57 +15572,100 @@ async def tts_join(member):
         need = role.mention if role else "the required role"
         return False, f"You need {need} to use TTS here."
     voice = guild.voice_client
-    if voice and voice.is_connected() and voice.channel != channel:
+    # Already in this exact channel with a live session → just confirm
+    if (
+        voice
+        and voice.is_connected()
+        and voice.channel
+        and voice.channel.id == channel.id
+        and guild.id in _tts_sessions
+    ):
+        names = "on" if settings.get("say_names") else "off"
+        return True, (
+            f"✅ 🔊 Already in {channel.mention}. I'll keep reading everything sent in "
+            f"{channel.mention} out loud.\n"
+            f"Language: **{_tts_voice_label(settings)}** • Names: **{names}** • `/tts leave` to stop."
+        )
+    if voice and voice.is_connected() and voice.channel and voice.channel.id != channel.id:
+        # Move if the other channel is empty of humans, otherwise refuse
         if any(not m.bot for m in voice.channel.members):
             return False, f"I'm already being used in {voice.channel.mention}."
-    permissions = channel.permissions_for(guild.me)
-    if not (permissions.view_channel and permissions.connect and permissions.speak):
-        return False, "I need **View Channel**, **Connect**, and **Speak** in that voice channel."
-    try:
-        if voice and voice.is_connected():
+        try:
             await voice.move_to(channel)
-        else:
-            if voice:
+        except Exception as error:
+            logger.exception("TTS move failed")
+            return False, f"I couldn't move to that channel ({type(error).__name__})."
+    else:
+        permissions = channel.permissions_for(guild.me)
+        if not (permissions.view_channel and permissions.connect and permissions.speak):
+            return False, "I need **View Channel**, **Connect**, and **Speak** in that voice channel."
+        try:
+            if voice and voice.is_connected():
                 await voice.disconnect(force=True)
-            await channel.connect(timeout=30, self_deaf=True)
-    except Exception as error:
-        logger.exception("TTS could not connect to voice")
-        if guild.voice_client:
-            await guild.voice_client.disconnect(force=True)
-        return False, f"I couldn't connect to voice ({type(error).__name__}). Check the console."
+            # self_deaf=True avoids the bot hearing itself; it can still speak
+            await channel.connect(timeout=30, reconnect=True, self_deaf=True)
+        except Exception as error:
+            logger.exception("TTS could not connect to voice")
+            if guild.voice_client:
+                try:
+                    await guild.voice_client.disconnect(force=True)
+                except Exception:
+                    pass
+            return False, f"I couldn't connect to voice ({type(error).__name__}). Check the console."
+
+    # Ensure player session exists
     if guild.id not in _tts_sessions:
         queue = asyncio.Queue(maxsize=TTS_QUEUE_LIMIT)
         skip_event = asyncio.Event()
+        task = asyncio.create_task(_tts_player(guild, queue, skip_event), name=f"tts-player-{guild.id}")
         _tts_sessions[guild.id] = {
             "queue": queue,
-            "task": asyncio.create_task(_tts_player(guild, queue, skip_event)),
+            "task": task,
             "skip": skip_event,
+            "channel_id": channel.id,
         }
-    lang = settings.get("language", "en")
-    tld = settings.get("tld", "us")
-    voice_label = next(
-        (label for key, (l, t, label) in TTS_VOICES.items() if l == lang and t == tld),
-        f"{lang}/{tld}",
-    )
+    else:
+        _tts_sessions[guild.id]["channel_id"] = channel.id
+        queue = _tts_sessions[guild.id]["queue"]
+
+    # Short join beep so you know audio works
+    try:
+        if not queue.full():
+            queue.put_nowait("TTS connected.")
+    except Exception:
+        pass
+
     names = "on" if settings.get("say_names") else "off"
+    # Match the SAR RNG style closely
     return True, (
-        f"✅ 🔊 Joined {channel.mention}. I'll read chat in this voice channel out loud "
-        f"(and follow if moved).\n"
-        f"**Steal A Galacticrot TTS** · Language: **{voice_label}** · Names: **{names}** · "
-        f"`/tts leave` to stop · `/tts status` for settings."
+        f"✅ 🔊 Joined {channel.mention}. I'll read everything sent in {channel.mention} out loud "
+        f"(this voice channel's chat, and I'll follow if I get moved).\n"
+        f"Language: **{_tts_voice_label(settings)}** • Names: **{names}** • `/tts leave` to stop."
     )
 
 
 async def tts_leave(member):
-    voice = member.guild.voice_client
-    if voice is None:
+    guild = member.guild
+    voice = guild.voice_client
+    if voice is None or not voice.is_connected():
+        # Clean any zombie session
+        _tts_end_session(guild.id)
         return False, "I'm not in a voice channel."
-    in_same = member.voice and member.voice.channel == voice.channel
+    channel = voice.channel
+    in_same = member.voice and member.voice.channel and member.voice.channel.id == channel.id
     if not in_same and not is_staff_member(member):
         return False, "Join my voice channel to make me leave."
-    _tts_end_session(member.guild.id)
-    await voice.disconnect(force=True)
-    return True, "👋 Left the voice channel. Steal A Galacticrot TTS stopped."
+    ch_mention = channel.mention if channel else "the voice channel"
+    _tts_end_session(guild.id)
+    try:
+        await voice.disconnect(force=True)
+    except Exception:
+        logger.exception("TTS leave disconnect failed")
+    # Same style as join, but leave
+    return True, (
+        f"✅ 🔇 Left {ch_mention}. I won't read chat out loud anymore.\n"
+        f"Use `/tts join` when you want me back."
+    )
 
 
 async def tts_skip(member):
@@ -15636,18 +15728,12 @@ def _tts_status_embed(guild):
     settings = tts_get_settings(guild.id)
     session = _tts_sessions.get(guild.id)
     voice = guild.voice_client
-    lang = settings.get("language", "en")
-    tld = settings.get("tld", "us")
-    voice_label = next(
-        (label for key, (l, t, label) in TTS_VOICES.items() if l == lang and t == tld),
-        f"{lang}/{tld}",
-    )
     role = guild.get_role(settings["required_role_id"]) if settings.get("required_role_id") else None
     text_ch = guild.get_channel(settings["text_channel_id"]) if settings.get("text_channel_id") else None
     lines = [
         f"**Voice channel:** {voice.channel.mention if voice and voice.is_connected() else 'Not connected'}",
         f"**Queue:** {session['queue'].qsize() if session else 0} / {TTS_QUEUE_LIMIT}",
-        f"**Language / accent:** {voice_label}",
+        f"**Language / accent:** {_tts_voice_label(settings)}",
         f"**Say names:** {'on' if settings.get('say_names') else 'off'}",
         f"**Required role:** {role.mention if role else 'none (everyone)'}",
         f"**Required prefix:** `{settings['required_prefix']}`" if settings.get("required_prefix") else "**Required prefix:** none",
@@ -15692,13 +15778,15 @@ tts_group = discord.app_commands.Group(
 @tts_group.command(name="join", description="Join your voice channel and read its chat out loud")
 async def tts_join_slash(interaction: discord.Interaction):
     await interaction.response.defer()
-    await interaction.followup.send(embed=_tts_embed(*await tts_join(interaction.user)))
+    ok, msg = await tts_join(interaction.user)
+    await interaction.followup.send(embed=_tts_embed(ok, msg))
 
 
 @tts_group.command(name="leave", description="Stop reading and leave the voice channel")
 async def tts_leave_slash(interaction: discord.Interaction):
     await interaction.response.defer()
-    await interaction.followup.send(embed=_tts_embed(*await tts_leave(interaction.user)))
+    ok, msg = await tts_leave(interaction.user)
+    await interaction.followup.send(embed=_tts_embed(ok, msg))
 
 
 @tts_group.command(name="skip", description="Skip the message being read right now")
@@ -15920,7 +16008,6 @@ async def tts_nick_slash(interaction: discord.Interaction, name: str = None):
 @tts_group.command(name="voices", description="List available TTS languages and accents")
 async def tts_voices_slash(interaction: discord.Interaction):
     lines = [f"`{key}` — {label}" for key, (_, _, label) in TTS_VOICES.items()]
-    # Split into chunks for Discord field limits
     embed = discord.Embed(
         title="🌌 Steal A Galacticrot · TTS Voices",
         description="Use `/tts language <code>` to switch.\n\n" + "\n".join(lines[:40]),
@@ -15945,7 +16032,7 @@ async def tts_help_slash(interaction: discord.Interaction):
         description=(
             "**Main**\n"
             "`/tts join` — Join your voice channel and read its chat\n"
-            "`/tts leave` — Leave and stop\n"
+            "`/tts leave` — Leave and stop (bot stays until you use this)\n"
             "`/tts skip` — Skip the current message\n"
             "`/tts clear` — Clear the queue\n"
             "`/tts say <text>` — Queue a custom line\n"
@@ -16031,40 +16118,63 @@ MEMBER_ALLOWED_COMMANDS.add("tts")
 
 
 async def _tts_message_listener(message):
-    if message.guild is None or message.author.id in COMMAND_BANNED_USER_IDS:
+    if message.guild is None:
         return
+    if message.author.id in COMMAND_BANNED_USER_IDS:
+        return
+    # Never read the bot's own messages
+    if bot.user and message.author.id == bot.user.id:
+        return
+
     session = _tts_sessions.get(message.guild.id)
     voice = message.guild.voice_client
     if not session or voice is None or not voice.is_connected():
         return
+
     settings = tts_get_settings(message.guild.id)
-    # Which channels are allowed?
-    allowed_channel_ids = {voice.channel.id}
+
+    # Read: the voice channel's own chat, plus optional extra text channel
+    allowed_channel_ids = set()
+    if voice.channel is not None:
+        allowed_channel_ids.add(voice.channel.id)
+    # Also trust the channel we joined into (in case of move lag)
+    joined_id = session.get("channel_id")
+    if joined_id:
+        allowed_channel_ids.add(joined_id)
     extra = settings.get("text_channel_id")
     if extra:
         allowed_channel_ids.add(extra)
+
     if message.channel.id not in allowed_channel_ids:
         return
+
     if settings.get("bot_ignore") and message.author.bot:
         return
-    if message.content.startswith(PREFIX):
+    # Ignore prefix commands
+    content_raw = message.content or ""
+    if content_raw.startswith(PREFIX):
         return
     if not _tts_can_use(message.author, settings):
         return
     if settings.get("require_voice"):
-        if not (message.author.voice and message.author.voice.channel == voice.channel):
+        if not (message.author.voice and message.author.voice.channel
+                and message.author.voice.channel.id == voice.channel.id):
             return
-    content = message.clean_content or ""
+
+    content = message.clean_content or content_raw
     prefix = settings.get("required_prefix")
     if prefix:
         if not content.startswith(prefix):
             return
         content = content[len(prefix):].lstrip()
+
     text = tts_clean_text(content, settings)
     if not text:
         return
     if session["queue"].full():
+        logger.warning("TTS queue full, dropping message from %s", message.author.id)
         return
+
     if settings.get("say_names"):
         name = tts_clean_text(tts_spoken_name(message.guild.id, message.author), settings) or "Someone"
         spoken = f"{name} says {text}"
@@ -16072,19 +16182,26 @@ async def _tts_message_listener(message):
         spoken = text
     try:
         session["queue"].put_nowait(spoken)
+        logger.info("TTS queued guild=%s author=%s text=%s", message.guild.id, message.author.id, spoken[:80])
     except asyncio.QueueFull:
         pass
 
 
 async def _tts_voice_listener(member, before, after):
+    """Only clean up when the *bot itself* is disconnected. Do NOT auto-leave
+    when humans leave — stay until someone runs /tts leave."""
     guild = member.guild
-    if bot.user and member.id == bot.user.id and after.channel is None:
+    if bot.user is None:
+        return
+    # Bot was disconnected / kicked / moved out
+    if member.id == bot.user.id and after.channel is None:
         _tts_end_session(guild.id)
         return
-    voice = guild.voice_client
-    if voice and guild.id in _tts_sessions and not any(not m.bot for m in voice.channel.members):
-        _tts_end_session(guild.id)
-        await voice.disconnect(force=True)
+    # If the bot was moved to another channel, keep the session and update channel_id
+    if member.id == bot.user.id and after.channel is not None:
+        session = _tts_sessions.get(guild.id)
+        if session:
+            session["channel_id"] = after.channel.id
 
 
 bot.add_listener(_tts_message_listener, "on_message")
