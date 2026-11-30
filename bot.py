@@ -704,7 +704,8 @@ for _bp in (
     "/app/data/galaxy_coins_backup.json",
     os.path.join(_script_dir, "galaxy_coins_backup.json"),
 ):
-    if _bp and _bp not in COIN_BACKUP_PATHS:
+    # Skip /data and /app/data on hosts that don't have them (e.g. Wispbyte).
+    if _bp and os.path.isdir(os.path.dirname(_bp)) and _bp not in COIN_BACKUP_PATHS:
         COIN_BACKUP_PATHS.append(_bp)
 
 
