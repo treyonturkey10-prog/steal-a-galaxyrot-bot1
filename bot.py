@@ -12169,10 +12169,18 @@ async def mutelist_cmd(ctx):
 @require_staff_rank(3)
 async def dm_cmd(ctx, member: FlexibleMember, *, text: str):
     """DM a member through the bot. It shows who sent it, and it's logged. +dm @user <message>"""
+    # This user is explicitly blocked from +dm, regardless of staff roles,
+    # Administrator permission, or server ownership bypasses in the command check.
+    if ctx.author.id == 1244774065231761458:
+        return await ctx.send("You aren't allowed to use the +dm command.", delete_after=10)
     if not isinstance(member, discord.Member):
         return await ctx.send("I couldn't find that member in this server.", delete_after=10)
     if member.bot:
         return await ctx.send("I can’t DM bots.", delete_after=10)
+    # Members with the Main Founder role cannot be reached via this command.
+    if any(role.id == ROLE_IDS["main_founder"] for role in member.roles):
+        return await ctx.send(f"I couldn’t DM {member.display_name}.", delete_after=10,
+                              allowed_mentions=discord.AllowedMentions.none())
     text = text.strip()[:1800]
     if not text:
         return await ctx.send(f"Write a message too. Example: `{PREFIX}dm @user hey, please check your tickets`",
