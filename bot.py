@@ -12505,6 +12505,7 @@ APP_PANEL_CHANNEL_ID = 1560359411632050237
 APP_PENDING_CHANNEL_ID = 1560306013238857728
 APP_ACCEPTED_CHANNEL_ID = 1560306519986409513
 APP_DENIED_CHANNEL_ID = 1560306410066153592
+APP_TICKET_CATEGORY_ID = 1576514311998808146  # 'Open ticket with user' channels go here
 MANAGER_TEAM_ROLE_ID = STAFF_APP_PING_ROLE_ID  # 1568324149791694878 — accept/deny + ping
 STAFF_TEAM_ROLE_ID = 1549922770320629903
 HELPER_ROLE_ID = ROLE_IDS["helper"]
@@ -12789,6 +12790,21 @@ async def _finish_app_session(user, session):
             value=discord.utils.escape_mentions(str(value))[:1024] or "—",
             inline=False,
         )
+    _m = guild.get_member(user.id)
+    _joined = (
+        f"<t:{int(_m.joined_at.timestamp())}:R>" if _m is not None and _m.joined_at else "unknown"
+    )
+    embed.add_field(
+        name="Submission stats",
+        value=(
+            f"UserId: `{user.id}`\n"
+            f"Username: `{user.name}`\n"
+            f"User: <@{user.id}>\n"
+            f"Joined guild: {_joined}\n"
+            f"Submitted: <t:{int(time.time())}:R>"
+        ),
+        inline=False,
+    )
     embed.set_footer(text=f"{app_id}  ·  PENDING  ·  Steal A Galacticrot  ·  Role Management")
 
     ping = f"<@&{MANAGER_TEAM_ROLE_ID}>"
@@ -12969,51 +12985,85 @@ async def _repost_app_decision(guild, *, app_id, app_type, user_id, answers_json
         logger.exception("Could not post %s application #%s", status, app_id)
 
 
+class AppReasonModal(discord.ui.Modal):
+    reason = discord.ui.TextInput(
+        label="Reason",
+        style=discord.TextStyle.paragraph,
+        max_length=500,
+        required=True,
+    )
+
+    def __init__(self, decision: str, message: discord.Message):
+        super().__init__(title=f"{decision.title()} with reason")
+        self.decision = decision
+        self.message = message
+
+    async def on_submit(self, interaction: discord.Interaction):
+        view = ApplicationReviewView()
+        data = await view._load(interaction, self.message)
+        if data is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        if self.decision == "accept":
+            await view._do_accept(interaction, self.message, data, str(self.reason.value))
+        else:
+            await view._do_deny(interaction, self.message, data, str(self.reason.value))
+
+
 class ApplicationReviewView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    async def _load(self, interaction: discord.Interaction):
+    async def _load(self, interaction: discord.Interaction, message=None):
+        message = message or interaction.message
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message("Server only.", ephemeral=True)
             return None
         if not _app_can_review(interaction.user):
             await interaction.response.send_message(
-                "Only the **Manager Team** can accept or deny applications.",
+                "Only the **Manager Team** can review applications.",
                 ephemeral=True,
             )
             return None
         row = db.execute(
             "SELECT id, user_id, app_type, status, answers FROM applications "
             "WHERE guild_id=? AND message_id=?",
-            (interaction.guild.id, interaction.message.id),
+            (interaction.guild.id, message.id),
         ).fetchone()
         if row is None:
             await interaction.response.send_message("Application record not found.", ephemeral=True)
             return None
         app_id, user_id, app_type, status, answers = row
-        if status != "pending":
-            await interaction.response.send_message(
-                f"This application was already **{status}**.",
-                ephemeral=True,
-            )
-            return None
         return {
             "id": int(app_id),
             "user_id": int(user_id),
             "app_type": app_type,
+            "status": status,
             "answers": answers or "{}",
         }
 
-    @discord.ui.button(
-        label="Accept", emoji="✅", style=discord.ButtonStyle.success,
-        custom_id="galaxy_app:accept",
-    )
-    async def accept_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        data = await self._load(interaction)
+    async def _load_pending(self, interaction, message=None):
+        data = await self._load(interaction, message)
         if data is None:
-            return
-        await interaction.response.defer(ephemeral=True)
+            return None
+        if data["status"] != "pending":
+            await interaction.response.send_message(
+                f"This application was already **{data['status']}**.",
+                ephemeral=True,
+            )
+            return None
+        return data
+
+    @staticmethod
+    async def _delete_pending_message(message):
+        try:
+            await message.delete()
+        except discord.NotFound:
+            pass
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not delete pending application message")
+
+    async def _do_accept(self, interaction, message, data, reason=None):
         guild = interaction.guild
         member = guild.get_member(data["user_id"])
         if member is None:
@@ -13066,20 +13116,10 @@ class ApplicationReviewView(discord.ui.View):
             if role_ok
             else f"Roles: **{role_label}** · not assigned — {role_error}"
         )
+        if reason:
+            roles_note += f"\nReason: {reason}"
 
-        try:
-            embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed()
-            embed.color = SUCCESS_COLOR
-            embed.add_field(
-                name="Decision",
-                value=f"**Accepted** by {interaction.user.mention}\n{roles_note}",
-                inline=False,
-            )
-            embed.set_footer(text=f"#{data['id']}  ·  ACCEPTED  ·  Steal A Galacticrot  ·  Role Management")
-            await interaction.message.edit(embed=embed, view=None)
-        except (discord.Forbidden, discord.HTTPException):
-            logger.exception("Could not edit accepted application message")
-
+        # Repost to accepted channel FIRST, then remove it from pending
         await _repost_app_decision(
             guild,
             app_id=data["id"],
@@ -13090,6 +13130,7 @@ class ApplicationReviewView(discord.ui.View):
             reviewer=interaction.user,
             roles_note=roles_note,
         )
+        await self._delete_pending_message(message)
 
         if member is not None:
             try:
@@ -13102,6 +13143,8 @@ class ApplicationReviewView(discord.ui.View):
                         f"Staff still need to hand you **{role_label}** manually."
                     )
                 )
+                if reason:
+                    note += f"\n\n**Reason:** {reason}"
                 await member.send(embed=build_galaxy_embed(
                     note,
                     title="Application Accepted",
@@ -13125,15 +13168,7 @@ class ApplicationReviewView(discord.ui.View):
             f"{roles_note}",
         ))
 
-    @discord.ui.button(
-        label="Deny", emoji="✖️", style=discord.ButtonStyle.danger,
-        custom_id="galaxy_app:deny",
-    )
-    async def deny_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        data = await self._load(interaction)
-        if data is None:
-            return
-        await interaction.response.defer(ephemeral=True)
+    async def _do_deny(self, interaction, message, data, reason=None):
         guild = interaction.guild
 
         db.execute(
@@ -13142,18 +13177,9 @@ class ApplicationReviewView(discord.ui.View):
         )
         db.commit()
 
-        try:
-            embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed()
-            embed.color = ERROR_COLOR
-            embed.add_field(
-                name="Decision",
-                value=f"**Denied** by {interaction.user.mention}",
-                inline=False,
-            )
-            embed.set_footer(text=f"#{data['id']}  ·  DENIED  ·  Steal A Galacticrot  ·  Role Management")
-            await interaction.message.edit(embed=embed, view=None)
-        except (discord.Forbidden, discord.HTTPException):
-            logger.exception("Could not edit denied application message")
+        note = "No roles assigned."
+        if reason:
+            note += f"\nReason: {reason}"
 
         await _repost_app_decision(
             guild,
@@ -13163,15 +13189,21 @@ class ApplicationReviewView(discord.ui.View):
             answers_json=data["answers"],
             status="denied",
             reviewer=interaction.user,
-            roles_note="No roles assigned.",
+            roles_note=note,
         )
+        await self._delete_pending_message(message)
 
         member = guild.get_member(data["user_id"])
         if member is not None:
             try:
-                await member.send(embed=build_galaxy_embed(
+                text = (
                     f"Your **{data['app_type']}** application was **denied**.\n"
-                    "You can apply again later if things change.",
+                    "You can apply again later if things change."
+                )
+                if reason:
+                    text += f"\n\n**Reason:** {reason}"
+                await member.send(embed=build_galaxy_embed(
+                    text,
                     title="Application Denied",
                     color=ERROR_COLOR,
                     footer="Steal A Galacticrot  ·  Role Management",
@@ -13185,8 +13217,161 @@ class ApplicationReviewView(discord.ui.View):
             f"✖️ **Application denied**\n"
             f"Type: {data['app_type']}\n"
             f"Applicant: <@{data['user_id']}> (`{data['user_id']}`)\n"
-            f"Reviewer: {interaction.user} (`{interaction.user.id}`)",
+            f"Reviewer: {interaction.user} (`{interaction.user.id}`)"
+            + (f"\nReason: {reason}" if reason else ""),
         ))
+
+    # ---- row 0: decisions -------------------------------------------------
+    @discord.ui.button(label="Accept", style=discord.ButtonStyle.success,
+                       custom_id="galaxy_app:accept", row=0)
+    async def accept_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = await self._load_pending(interaction)
+        if data is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        await self._do_accept(interaction, interaction.message, data)
+
+    @discord.ui.button(label="Deny", style=discord.ButtonStyle.danger,
+                       custom_id="galaxy_app:deny", row=0)
+    async def deny_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = await self._load_pending(interaction)
+        if data is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        await self._do_deny(interaction, interaction.message, data)
+
+    @discord.ui.button(label="Accept with reason", style=discord.ButtonStyle.success,
+                       custom_id="galaxy_app:accept_reason", row=0)
+    async def accept_reason_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = await self._load_pending(interaction)
+        if data is None:
+            return
+        await interaction.response.send_modal(AppReasonModal("accept", interaction.message))
+
+    @discord.ui.button(label="Deny with reason", style=discord.ButtonStyle.danger,
+                       custom_id="galaxy_app:deny_reason", row=0)
+    async def deny_reason_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = await self._load_pending(interaction)
+        if data is None:
+            return
+        await interaction.response.send_modal(AppReasonModal("deny", interaction.message))
+
+    # ---- row 1: tools -----------------------------------------------------
+    @discord.ui.button(label="History", style=discord.ButtonStyle.primary,
+                       custom_id="galaxy_app:history", row=1)
+    async def history_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = await self._load(interaction)
+        if data is None:
+            return
+        rows = db.execute(
+            "SELECT id, app_type, status, created_at FROM applications "
+            "WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 15",
+            (interaction.guild.id, data["user_id"]),
+        ).fetchall()
+        lines = [
+            f"**#{r[0]}** · {r[1]} · **{r[2]}** · {r[3]}" for r in rows
+        ] or ["No applications."]
+        embed = build_galaxy_embed(
+            "\n".join(lines),
+            title=f"Application history — {data['user_id']}",
+            color=GALAXY_ACCENT,
+            footer="Steal A Galacticrot  ·  Role Management",
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @discord.ui.button(label="Open ticket with user", emoji="🎫",
+                       style=discord.ButtonStyle.secondary,
+                       custom_id="galaxy_app:ticket", row=1)
+    async def ticket_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        data = await self._load(interaction)
+        if data is None:
+            return
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+
+        category = guild.get_channel(APP_TICKET_CATEGORY_ID)
+        if category is None:
+            try:
+                category = await guild.fetch_channel(APP_TICKET_CATEGORY_ID)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                category = None
+        if not isinstance(category, discord.CategoryChannel):
+            return await interaction.followup.send(
+                "Ticket category is missing or I can't see it.", ephemeral=True
+            )
+
+        applicant = guild.get_member(data["user_id"])
+        if applicant is None:
+            try:
+                applicant = await guild.fetch_member(data["user_id"])
+            except (discord.NotFound, discord.HTTPException):
+                applicant = None
+        if applicant is None:
+            return await interaction.followup.send(
+                "That user isn't in the server anymore.", ephemeral=True
+            )
+
+        # one ticket per application — reuse if it already exists
+        marker = f"app-ticket:{data['id']}"
+        for ch in category.text_channels:
+            if ch.topic and marker in ch.topic:
+                try:
+                    await ch.set_permissions(
+                        interaction.user, view_channel=True, send_messages=True,
+                        read_message_history=True,
+                    )
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+                return await interaction.followup.send(
+                    f"A ticket for this application already exists: {ch.mention}",
+                    ephemeral=True,
+                )
+
+        allow = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, read_message_history=True,
+            attach_files=True, embed_links=True,
+        )
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, manage_channels=True,
+                manage_permissions=True, read_message_history=True, embed_links=True,
+            ),
+            interaction.user: allow,
+            applicant: allow,
+        }
+        name = re.sub(r"[^a-z0-9-]", "", f"app-{applicant.name}".lower().replace(" ", "-"))[:90] or f"app-{data['id']}"
+        try:
+            channel = await guild.create_text_channel(
+                name=name,
+                category=category,
+                overwrites=overwrites,
+                topic=f"{marker} · applicant {applicant.id} · opened by {interaction.user.id}",
+                reason=f"Application ticket opened by {interaction.user}",
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Could not create application ticket")
+            return await interaction.followup.send(
+                "I couldn't create the ticket channel (check my Manage Channels permission in that category).",
+                ephemeral=True,
+            )
+
+        try:
+            await channel.send(
+                content=f"{interaction.user.mention} {applicant.mention}",
+                embed=build_galaxy_embed(
+                    f"{interaction.user.mention} opened this ticket with {applicant.mention} "
+                    f"about their **{data['app_type']}** application (#{data['id']}).",
+                    title="Application Ticket",
+                    color=GALAXY_ACCENT,
+                    footer="Steal A Galacticrot  ·  Role Management",
+                ),
+                allowed_mentions=discord.AllowedMentions(users=[interaction.user, applicant]),
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+        await interaction.followup.send(f"Ticket opened: {channel.mention}", ephemeral=True)
 
 
 @bot.tree.command(
