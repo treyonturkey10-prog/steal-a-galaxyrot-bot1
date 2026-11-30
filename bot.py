@@ -459,7 +459,7 @@ bot = commands.Bot(
 BOT_STARTED_AT = time.time()
 
 # Users who can NEVER use any bot command (prefix or slash), regardless of roles/admin.
-COMMAND_BANNED_USER_IDS = {841710745897009212}
+COMMAND_BANNED_USER_IDS = {841710745897009212, 1244774065231761458}
 
 
 @bot.check
@@ -468,15 +468,29 @@ async def _global_command_ban(ctx):
 
 
 async def _slash_command_ban_check(interaction: discord.Interaction) -> bool:
-    if interaction.user.id in COMMAND_BANNED_USER_IDS:
-        try:
-            await interaction.response.send_message(
-                "You can't use this bot's commands.", ephemeral=True
-            )
-        except (discord.HTTPException, discord.InteractionResponded):
-            pass
-        return False
-    return True
+    # Silent: no reply at all for banned users.
+    return interaction.user.id not in COMMAND_BANNED_USER_IDS
+
+
+def _install_view_ban():
+    """Make buttons, selects and modals ignore banned users too, even on views
+    that define their own interaction_check."""
+    def _wrap(orig):
+        async def wrapper(self, *args, **kwargs):
+            for a in list(args) + list(kwargs.values()):
+                if isinstance(a, discord.Interaction):
+                    if a.user.id in COMMAND_BANNED_USER_IDS:
+                        return
+                    break
+            return await orig(self, *args, **kwargs)
+        return wrapper
+
+    for cls in (discord.ui.View, getattr(discord.ui, "Modal", None)):
+        if cls is not None and hasattr(cls, "_scheduled_task"):
+            cls._scheduled_task = _wrap(cls._scheduled_task)
+
+
+_install_view_ban()
 
 
 bot.tree.interaction_check = _slash_command_ban_check
@@ -3291,6 +3305,8 @@ async def handle_dm_chat(message):
 
 @bot.event
 async def on_message(message):
+    if message.author.id in COMMAND_BANNED_USER_IDS:
+        return  # bot ignores these users completely
     # DMs: no casual chat replies. Application answers are handled by
     # _application_dm_listener; prefix commands in DMs still work via process_commands.
     if message.guild is None:
