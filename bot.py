@@ -15582,13 +15582,37 @@ def tts_opus_ready():
     return False
 
 
+def tts_davey_problem():
+    """davey 0.2+ with discord.py <= 2.7.1 gives SILENT voice (DAVE never becomes ready).
+    Returns a human string if that combination is installed, else None."""
+    try:
+        from importlib.metadata import version
+        dv = version("davey")
+    except Exception:
+        return None
+    try:
+        nums = [int(x) for x in re.findall(r"\d+", dv)[:3]]
+        while len(nums) < 3:
+            nums.append(0)
+        dpy = tuple(discord.version_info[:3])
+    except Exception:
+        return None
+    if tuple(nums) >= (0, 2, 0) and dpy <= (2, 7, 1):
+        return (
+            f"davey {dv} is too new for discord.py {discord.__version__} and makes the bot silent. "
+            f"In your host Packages replace `davey` with `davey==0.1.7`, then restart."
+        )
+    return None
+
+
 def tts_diagnostics():
     """Plain facts about the voice stack, shown in /tts status and /tts test."""
     import importlib.util
     info = {
         "discord.py": getattr(discord, "__version__", "?"),
         "dave_ok": importlib.util.find_spec("davey") is not None
-        and tuple(getattr(discord, "version_info", (0, 0, 0))[:2]) >= (2, 7),
+        and tuple(getattr(discord, "version_info", (0, 0, 0))[:2]) >= (2, 7)
+        and tts_davey_problem() is None,
         "opus": tts_opus_ready(),
         "ffmpeg": tts_ffmpeg_path(),
     }
@@ -15603,6 +15627,9 @@ def tts_missing_requirements():
             missing.append(f"discord.py 2.7+ (you have {discord.__version__})")
     except Exception:
         pass
+    _dv = tts_davey_problem()
+    if _dv:
+        missing.append("**davey version** — " + _dv)
     if not tts_opus_ready():
         missing.append("libopus (system Opus library)")
     if importlib.util.find_spec("nacl") is None:
@@ -15789,6 +15816,65 @@ def _tts_pad_pcm(pcm):
     return lead + body + tail
 
 
+_tts_self_reconnect = set()  # guild_ids where WE are deliberately reconnecting voice
+_tts_dave_retry_at = {}  # guild_id -> loop time of last forced reconnect
+
+
+def _tts_dave_ready(voice):
+    """True/False for the DAVE session, None when no DAVE session exists."""
+    conn = getattr(voice, "_connection", None)
+    sess = getattr(conn, "dave_session", None)
+    if sess is None:
+        return None
+    try:
+        return bool(getattr(sess, "ready", True))
+    except Exception:
+        return None
+
+
+async def _tts_wait_dave(voice, timeout):
+    end = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < end:
+        state = _tts_dave_ready(voice)
+        if state is None or state:
+            return True
+        await asyncio.sleep(0.25)
+    return False
+
+
+async def _tts_ensure_dave(guild, voice):
+    """Discord drops our audio unless the DAVE encryption session is ready.
+    Wait for it; if it never gets ready, reconnect voice once to rebuild it."""
+    if await _tts_wait_dave(voice, 6):
+        return voice
+    loop = asyncio.get_running_loop()
+    last = _tts_dave_retry_at.get(guild.id, -999)
+    if loop.time() - last < 90:
+        return voice
+    _tts_dave_retry_at[guild.id] = loop.time()
+    channel = voice.channel
+    logger.warning("TTS: DAVE not ready in guild %s, reconnecting voice to rebuild it", guild.id)
+    _tts_self_reconnect.add(guild.id)
+    try:
+        try:
+            await voice.disconnect(force=True)
+        except Exception:
+            pass
+        await asyncio.sleep(2.0)
+        if not await _tts_connect_channel(guild, channel):
+            raise RuntimeError("could not reconnect voice to rebuild encryption")
+        voice = guild.voice_client
+        await asyncio.sleep(1.0)
+        if voice is not None and await _tts_wait_dave(voice, 10):
+            logger.info("TTS: DAVE ready after reconnect (guild %s)", guild.id)
+        else:
+            logger.error("TTS: DAVE STILL not ready after reconnect (guild %s)", guild.id)
+            _tts_last_error[guild.id] = "voice encryption (DAVE) never became ready, even after reconnect"
+    finally:
+        _tts_self_reconnect.discard(guild.id)
+    return guild.voice_client
+
+
 async def _tts_player(guild, queue, skip_event):
     import tempfile
     loop = asyncio.get_running_loop()
@@ -15824,6 +15910,9 @@ async def _tts_player(guild, queue, skip_event):
             voice = guild.voice_client
             if voice is None or not voice.is_connected():
                 raise RuntimeError("voice connection dropped before playback")
+            voice = await _tts_ensure_dave(guild, voice)
+            if voice is None or not voice.is_connected():
+                raise RuntimeError("voice connection dropped while rebuilding encryption")
             if voice.is_playing():
                 voice.stop()
                 await asyncio.sleep(0.15)
@@ -15934,7 +16023,7 @@ async def tts_join(member):
         return False, (
             "Voice isn't set up on the host yet. Missing packages: "
             + ", ".join(missing)
-            + "\n\nOn the host Packages tab keep: `discord.py>=2.7`, `PyNaCl`, `davey`, `edge-tts`, "
+            + "\n\nOn the host Packages tab keep: `discord.py>=2.7`, `PyNaCl`, `davey==0.1.7`, `edge-tts`, "
             "`gTTS`, `imageio-ffmpeg`. If `libopus` is listed, the host OS must provide it "
             "(ask the host to install `libopus0` / `opus`)."
         )
@@ -16111,6 +16200,11 @@ async def tts_say(member, text: str):
 def _tts_voice_facts(guild):
     """Mute state + DAVE encryption state of the live voice connection."""
     facts = []
+    try:
+        from importlib.metadata import version as _ver
+        facts.append(f"davey={_ver('davey')}")
+    except Exception:
+        facts.append("davey=NOT INSTALLED")
     me = guild.me
     vs = getattr(me, "voice", None)
     if vs is not None:
@@ -16156,7 +16250,7 @@ async def tts_test(member):
         session["queue"].put_nowait("Audio test. If you can hear this, text to speech is working.")
     except asyncio.QueueFull:
         return False, "The queue is full. Try `/tts clear` first."
-    for _ in range(60):
+    for _ in range(90):
         await asyncio.sleep(0.5)
         if _tts_last_error.get(guild.id) or (guild.id in _tts_last_peak and not voice.is_playing()):
             break
@@ -16202,6 +16296,8 @@ def _tts_status_embed(guild):
     diag = tts_diagnostics()
     lines.append(f"**discord.py:** `{diag['discord.py']}` • **DAVE (davey):** {'ok' if diag['dave_ok'] else 'MISSING/too old'}")
     lines.append(f"**Opus:** {'loaded' if diag['opus'] else 'NOT LOADED'}")
+    _dr = _tts_dave_ready(voice) if voice and voice.is_connected() else None
+    lines.append(f"**Voice encryption ready:** {'n/a' if _dr is None else ('yes' if _dr else 'NO — audio will be silent')}")
     peak = _tts_last_peak.get(guild.id)
     if peak is not None:
         lines.append(f"**Last clip loudness:** {peak}/32767")
@@ -16726,6 +16822,8 @@ async def _tts_voice_listener(member, before, after):
         return
     if member.id != bot.user.id:
         return
+    if guild.id in _tts_self_reconnect:
+        return
     # Bot moved to another channel — keep session pointed there
     if after.channel is not None:
         session = _tts_sessions.get(guild.id)
@@ -16766,6 +16864,10 @@ bot.add_listener(_tts_voice_listener, "on_voice_state_update")
 async def _tts_on_ready_restore():
     """After host restart / reconnect, sit back in every sticky TTS channel."""
     await asyncio.sleep(3)  # let guilds cache settle
+    _problem = tts_davey_problem()
+    if _problem:
+        logger.error("TTS VOICE WILL BE SILENT: %s", _problem)
+        print("[TTS] WARNING: " + _problem, flush=True)
     for guild_id, channel_id in _tts_sticky_all_active():
         if guild_id in _tts_manual_leave:
             continue
