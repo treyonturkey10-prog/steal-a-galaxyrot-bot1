@@ -516,7 +516,7 @@ bot = commands.Bot(
 BOT_STARTED_AT = time.time()
 
 # Users who can NEVER use any bot command (prefix or slash), regardless of roles/admin.
-COMMAND_BANNED_USER_IDS = {1244774065231761458}
+COMMAND_BANNED_USER_IDS = {}
 
 
 @bot.check
