@@ -10,6 +10,62 @@ import logging
 from collections import deque
 from datetime import datetime, timedelta, timezone
 
+# ---------------------------------------------------------------------------
+# VOICE FIX: davey 0.2+ makes discord.py 2.7.x voice completely silent.
+# Some hosts keep the newest davey even when `davey==0.1.7` is listed, so the bot
+# downgrades it itself on startup and restarts once so the right one is loaded.
+# ---------------------------------------------------------------------------
+def _fix_davey_version():
+    import sys
+    import subprocess
+    from importlib.metadata import version, PackageNotFoundError
+    try:
+        dv = version("davey")
+    except PackageNotFoundError:
+        return
+    nums = [int(x) for x in re.findall(r"\d+", dv)[:3]] or [0]
+    while len(nums) < 3:
+        nums.append(0)
+    if tuple(nums) < (0, 2, 0):
+        return
+    print(f"[voice-fix] davey {dv} is installed and breaks voice. Downgrading to <0.2 ...", flush=True)
+    if os.environ.get("GALAXY_DAVEY_FIX_TRIED") == "1":
+        print("[voice-fix] Already tried once; not looping. Fix the Packages list manually.", flush=True)
+        return
+    base = [sys.executable, "-m", "pip", "install", "--no-input", "--force-reinstall", "--no-deps",
+            "davey>=0.1.6,<0.2"]
+    ok = False
+    for extra in ([], ["--user"], ["--break-system-packages"], ["--user", "--break-system-packages"]):
+        try:
+            res = subprocess.run(base + extra, capture_output=True, text=True, timeout=240)
+        except Exception as exc:
+            print(f"[voice-fix] pip could not run: {exc}", flush=True)
+            continue
+        if res.returncode == 0:
+            ok = True
+            break
+        print("[voice-fix] pip failed:", (res.stderr or res.stdout)[-400:], flush=True)
+    if not ok:
+        print("[voice-fix] Could not downgrade davey automatically.", flush=True)
+        return
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", "from importlib.metadata import version; print(version('davey'))"],
+            capture_output=True, text=True, timeout=30,
+        ).stdout.strip()
+    except Exception:
+        out = ""
+    print(f"[voice-fix] davey is now {out or '?'}; restarting bot once to load it.", flush=True)
+    if out and out.split(".")[:2] != ["0", "2"] and not out.startswith(("0.2", "1.")):
+        os.environ["GALAXY_DAVEY_FIX_TRIED"] = "1"
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+try:
+    _fix_davey_version()
+except Exception as _exc:  # never stop the bot over this
+    print(f"[voice-fix] skipped: {_exc}", flush=True)
+
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
