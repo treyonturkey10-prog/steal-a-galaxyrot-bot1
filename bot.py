@@ -15672,16 +15672,32 @@ async def _tts_synthesize(text, path, settings):
 
 
 def _tts_make_source(path):
+    """Build a Discord-ready audio source at 48kHz stereo (what voice expects)."""
     exe = tts_ffmpeg_path()
     if not exe:
         raise RuntimeError("ffmpeg not found. Add the imageio-ffmpeg package on the host.")
-    # PCM is the most compatible path across discord.py / PyNaCl builds
-    return discord.FFmpegPCMAudio(
-        path,
-        executable=exe,
-        before_options="-nostdin",
-        options="-vn",
-    )
+    # Force decode → 48kHz s16le stereo. Quiet TTS is boosted via VolumeTransformer.
+    before = "-nostdin -loglevel warning"
+    # -filter:a volume=2.0 makes soft edge-tts/gTTS easier to hear
+    opts = "-vn -ac 2 -ar 48000 -filter:a volume=2.5"
+    try:
+        source = discord.FFmpegPCMAudio(
+            path,
+            executable=exe,
+            before_options=before,
+            options=opts,
+        )
+        return discord.PCMVolumeTransformer(source, volume=1.0)
+    except Exception:
+        logger.exception("FFmpegPCMAudio failed, trying Opus")
+        source = discord.FFmpegOpusAudio(
+            path,
+            executable=exe,
+            before_options=before,
+            options="-vn",
+            bitrate=128,
+        )
+        return source
 
 
 async def _tts_player(guild, queue, skip_event):
@@ -15716,9 +15732,39 @@ async def _tts_player(guild, queue, skip_event):
                 voice.stop()
                 await asyncio.sleep(0.12)
 
-            source = _tts_make_source(path)
+            # Convert to 48kHz stereo wav so Discord always gets valid PCM
+            wav_path = path + ".wav"
+            exe = tts_ffmpeg_path()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    exe, "-y", "-i", path,
+                    "-ac", "2", "-ar", "48000", "-sample_fmt", "s16",
+                    "-filter:a", "volume=2.5",
+                    wav_path,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+                if proc.returncode != 0 or not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 64:
+                    logger.error("ffmpeg convert failed: %s", (err or b"")[:300])
+                    play_path = path
+                else:
+                    play_path = wav_path
+            except Exception:
+                logger.exception("ffmpeg convert exception")
+                play_path = path
+
+            source = _tts_make_source(play_path)
+            # Ensure bot is not server-muted / self-muted
+            try:
+                if hasattr(voice, "guild") and voice.guild.me:
+                    await voice.guild.change_voice_state(
+                        channel=voice.channel, self_mute=False, self_deaf=False
+                    )
+            except Exception:
+                pass
             voice.play(source, after=finished)
-            logger.info("TTS [%s] guild=%s: %s", engine, guild.id, text[:80])
+            logger.info("TTS [%s] guild=%s playing=%s text=%s", engine, guild.id, play_path, text[:80])
 
             while not done.is_set():
                 try:
@@ -15744,10 +15790,11 @@ async def _tts_player(guild, queue, skip_event):
             except Exception:
                 pass
         finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            for p in (path, path + ".wav"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
 
 def _tts_end_session(guild_id):
@@ -15978,6 +16025,7 @@ def _tts_status_embed(guild):
     err = _tts_last_error.get(guild.id)
     lines = [
         f"**Voice channel:** {voice.channel.mention if voice and voice.is_connected() else 'Not connected'}",
+        f"**Speaking now:** {'yes' if voice and voice.is_playing() else 'no'}",
         f"**Queue:** {session['queue'].qsize() if session else 0} / {TTS_QUEUE_LIMIT}",
         f"**Language / voice:** {_tts_voice_label(settings)}",
         f"**Say names:** {'on' if settings.get('say_names') else 'off'}",
