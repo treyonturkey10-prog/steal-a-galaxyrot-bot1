@@ -16108,6 +16108,41 @@ async def tts_say(member, text: str):
     return True, f"📢 Queued: *{cleaned[:80]}{'…' if len(cleaned) > 80 else ''}*"
 
 
+def _tts_voice_facts(guild):
+    """Mute state + DAVE encryption state of the live voice connection."""
+    facts = []
+    me = guild.me
+    vs = getattr(me, "voice", None)
+    if vs is not None:
+        facts.append(
+            f"server-mute={vs.mute} self-mute={vs.self_mute} server-deaf={vs.deaf} suppressed={vs.suppress}"
+        )
+    voice = guild.voice_client
+    conn = getattr(voice, "_connection", None)
+    for obj, label in ((conn, "conn"), (voice, "vc")):
+        if obj is None:
+            continue
+        for name in dir(obj):
+            if "dave" not in name.lower():
+                continue
+            try:
+                val = getattr(obj, name)
+            except Exception:
+                continue
+            if callable(val):
+                continue
+            if name.lower().endswith("session") and val is not None:
+                for sub in ("ready", "protocol_version", "epoch", "status"):
+                    try:
+                        sv = getattr(val, sub)
+                        if not callable(sv):
+                            facts.append(f"{label}.{name}.{sub}={sv}")
+                    except Exception:
+                        pass
+            facts.append(f"{label}.{name}={str(val)[:40]}")
+    return facts
+
+
 async def tts_test(member):
     guild = member.guild
     voice = guild.voice_client
@@ -16131,6 +16166,10 @@ async def tts_test(member):
         f"discord.py `{diag['discord.py']}` • DAVE {'ok' if diag['dave_ok'] else '**MISSING/too old**'} • "
         f"Opus {'ok' if diag['opus'] else '**NOT LOADED**'} • ffmpeg {'ok' if diag['ffmpeg'] else '**MISSING**'}"
     )
+    facts = _tts_voice_facts(guild)
+    logger.info("TTS voice facts guild=%s: %s", guild.id, facts)
+    if facts:
+        report += "\n`" + " | ".join(facts)[:900] + "`"
     if err:
         return False, f"❌ Audio test failed: `{err[:200]}`\n{report}"
     return True, (
@@ -16638,7 +16677,7 @@ def _tts_queue_message(message):
     content_raw = message.content or ""
     if content_raw.startswith(PREFIX):
         return
-    if not _tts_can_use(message.author, settings):
+    if not _tts_can_use(message.author, settings) and not is_staff_member(message.author):
         return
     if settings.get("require_voice"):
         av = message.author.voice
