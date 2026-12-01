@@ -514,6 +514,7 @@ active_reminders = {}  # user_id -> list of asyncio.Task
 # Coins live in sqlite at /data/raiders.sqlite3 (hardcoded for Railway volumes).
 # Mount a volume at /data so this file survives deploys. The bot never wipes balances.
 import shutil
+import io
 
 def _safe_coin_totals(conn, where="", params=(), include_bank=False):
     """Return (holders, total) summed in Python.
@@ -4395,11 +4396,6 @@ async def on_message(message):
             f"📌 **Command used**\nMember: {message.author} (`{message.author.id}`)"
             f"\nChannel: {message.channel.mention}\nCommand: `{safe_command}`"
         ))
-    # Feed TTS from the main message path (belt-and-suspenders with the listener)
-    try:
-        _tts_queue_message(message)
-    except Exception:
-        pass
     await bot.process_commands(message)
 
 
@@ -15506,6 +15502,9 @@ async def _tts_rejoin_loop(guild_id, channel_id):
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 60)
                 continue
+            if guild_id in _tts_joining:
+                await asyncio.sleep(1)
+                continue
             voice = guild.voice_client
             if voice and voice.is_connected() and voice.channel and voice.channel.id == channel_id:
                 _tts_ensure_session(guild, channel_id)
@@ -15559,9 +15558,53 @@ def tts_ffmpeg_path():
     return _tts_ffmpeg_cached
 
 
+def tts_opus_ready():
+    """Make sure libopus is loaded (discord.py cannot send audio without it)."""
+    try:
+        if discord.opus.is_loaded():
+            return True
+    except Exception:
+        pass
+    import ctypes.util
+    candidates = []
+    found = ctypes.util.find_library("opus")
+    if found:
+        candidates.append(found)
+    candidates += ["libopus.so.0", "libopus.so", "libopus-0.dll", "libopus.0.dylib", "opus"]
+    for name in candidates:
+        try:
+            discord.opus.load_opus(name)
+            if discord.opus.is_loaded():
+                logger.info("Loaded Opus library: %s", name)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def tts_diagnostics():
+    """Plain facts about the voice stack, shown in /tts status and /tts test."""
+    import importlib.util
+    info = {
+        "discord.py": getattr(discord, "__version__", "?"),
+        "dave_ok": importlib.util.find_spec("davey") is not None
+        and tuple(getattr(discord, "version_info", (0, 0, 0))[:2]) >= (2, 7),
+        "opus": tts_opus_ready(),
+        "ffmpeg": tts_ffmpeg_path(),
+    }
+    return info
+
+
 def tts_missing_requirements():
     import importlib.util
     missing = []
+    try:
+        if tuple(discord.version_info[:2]) < (2, 7):
+            missing.append(f"discord.py 2.7+ (you have {discord.__version__})")
+    except Exception:
+        pass
+    if not tts_opus_ready():
+        missing.append("libopus (system Opus library)")
     if importlib.util.find_spec("nacl") is None:
         missing.append("PyNaCl")
     if importlib.util.find_spec("davey") is None:
@@ -15671,33 +15714,79 @@ async def _tts_synthesize(text, path, settings):
     raise RuntimeError(" | ".join(errors) if errors else "TTS engine failed")
 
 
-def _tts_make_source(path):
-    """Build a Discord-ready audio source at 48kHz stereo (what voice expects)."""
+_tts_last_peak = {}  # guild_id -> peak (0-32767) of the last clip we played
+_tts_joining = set()  # guild_ids currently inside tts_join (rejoin loop waits)
+_TTS_FRAME = 3840  # 20ms of 48kHz stereo s16le
+
+
+async def _tts_decode_pcm(path):
+    """Decode any audio file to raw s16le / 48kHz / stereo PCM in memory."""
     exe = tts_ffmpeg_path()
     if not exe:
         raise RuntimeError("ffmpeg not found. Add the imageio-ffmpeg package on the host.")
-    # Force decode → 48kHz s16le stereo. Quiet TTS is boosted via VolumeTransformer.
-    before = "-nostdin -loglevel warning"
-    # -filter:a volume=2.0 makes soft edge-tts/gTTS easier to hear
-    opts = "-vn -ac 2 -ar 48000 -filter:a volume=2.5"
+    proc = await asyncio.create_subprocess_exec(
+        exe, "-nostdin", "-loglevel", "error", "-i", path,
+        "-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
     try:
-        source = discord.FFmpegPCMAudio(
-            path,
-            executable=exe,
-            before_options=before,
-            options=opts,
-        )
-        return discord.PCMVolumeTransformer(source, volume=1.0)
-    except Exception:
-        logger.exception("FFmpegPCMAudio failed, trying Opus")
-        source = discord.FFmpegOpusAudio(
-            path,
-            executable=exe,
-            before_options=before,
-            options="-vn",
-            bitrate=128,
-        )
-        return source
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=40)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise RuntimeError("ffmpeg decode timed out")
+    if proc.returncode != 0 or not out:
+        raise RuntimeError("ffmpeg decode failed: " + (err or b"").decode("utf-8", "ignore")[:200])
+    return out
+
+
+def _tts_pcm_peak(pcm):
+    from array import array
+    import sys
+    usable = len(pcm) - (len(pcm) % 2)
+    arr = array("h")
+    arr.frombytes(pcm[:usable])
+    if sys.byteorder == "big":
+        arr.byteswap()
+    if not arr:
+        return 0
+    return max(max(arr), -min(arr))
+
+
+def _tts_normalize_pcm(pcm):
+    """Scale the clip so its loudest sample sits near full volume (gain capped)."""
+    from array import array
+    import sys
+    usable = len(pcm) - (len(pcm) % 2)
+    arr = array("h")
+    arr.frombytes(pcm[:usable])
+    if sys.byteorder == "big":
+        arr.byteswap()
+    if not arr:
+        return pcm
+    peak = max(max(arr), -min(arr))
+    if peak <= 0:
+        return pcm
+    gain = min((0.85 * 32767) / peak, 4.0)
+    if abs(gain - 1.0) > 0.05:
+        arr = array("h", (max(-32768, min(32767, int(x * gain))) for x in arr))
+    if sys.byteorder == "big":
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def _tts_pad_pcm(pcm):
+    """Add silence at both ends so Discord never clips the first/last syllable."""
+    lead = b"\x00" * (_TTS_FRAME * 12)   # ~240ms
+    tail = b"\x00" * (_TTS_FRAME * 10)   # ~200ms
+    body = pcm[: len(pcm) - (len(pcm) % _TTS_FRAME)]
+    rest = pcm[len(body):]
+    if rest:
+        body += rest + b"\x00" * (_TTS_FRAME - len(rest))
+    return lead + body + tail
 
 
 async def _tts_player(guild, queue, skip_event):
@@ -15713,12 +15802,32 @@ async def _tts_player(guild, queue, skip_event):
             voice = guild.voice_client
         if voice is None or not voice.is_connected():
             logger.warning("TTS drop (not connected): %s", text[:80])
+            _tts_last_error[guild.id] = "not connected to voice when trying to speak"
             continue
         settings = tts_get_settings(guild.id)
         handle, path = tempfile.mkstemp(suffix=".mp3")
         os.close(handle)
         try:
             engine = await _tts_synthesize(text, path, settings)
+            pcm = await _tts_decode_pcm(path)
+            if len(pcm) < _TTS_FRAME * 5:
+                raise RuntimeError("decoded audio is empty/too short")
+            peak = await asyncio.to_thread(_tts_pcm_peak, pcm)
+            _tts_last_peak[guild.id] = peak
+            if peak < 40:
+                raise RuntimeError(f"synthesized audio is silent (peak {peak}); TTS engine returned no sound")
+            pcm = await asyncio.to_thread(_tts_normalize_pcm, pcm)
+            pcm = _tts_pad_pcm(pcm)
+            seconds = len(pcm) / (_TTS_FRAME * 50)
+
+            # voice may have been replaced while we were synthesizing
+            voice = guild.voice_client
+            if voice is None or not voice.is_connected():
+                raise RuntimeError("voice connection dropped before playback")
+            if voice.is_playing():
+                voice.stop()
+                await asyncio.sleep(0.15)
+
             done = asyncio.Event()
             skip_event.clear()
 
@@ -15728,45 +15837,12 @@ async def _tts_player(guild, queue, skip_event):
                     _tts_last_error[guild.id] = f"playback: {error}"
                 loop.call_soon_threadsafe(done.set)
 
-            if voice.is_playing():
-                voice.stop()
-                await asyncio.sleep(0.12)
-
-            # Convert to 48kHz stereo wav so Discord always gets valid PCM
-            wav_path = path + ".wav"
-            exe = tts_ffmpeg_path()
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    exe, "-y", "-i", path,
-                    "-ac", "2", "-ar", "48000", "-sample_fmt", "s16",
-                    "-filter:a", "volume=2.5",
-                    wav_path,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                _, err = await asyncio.wait_for(proc.communicate(), timeout=30)
-                if proc.returncode != 0 or not os.path.isfile(wav_path) or os.path.getsize(wav_path) < 64:
-                    logger.error("ffmpeg convert failed: %s", (err or b"")[:300])
-                    play_path = path
-                else:
-                    play_path = wav_path
-            except Exception:
-                logger.exception("ffmpeg convert exception")
-                play_path = path
-
-            source = _tts_make_source(play_path)
-            # Ensure bot is not server-muted / self-muted
-            try:
-                if hasattr(voice, "guild") and voice.guild.me:
-                    await voice.guild.change_voice_state(
-                        channel=voice.channel, self_mute=False, self_deaf=False
-                    )
-            except Exception:
-                pass
+            source = discord.PCMAudio(io.BytesIO(pcm))
             voice.play(source, after=finished)
-            logger.info("TTS [%s] guild=%s playing=%s text=%s", engine, guild.id, play_path, text[:80])
+            logger.info("TTS [%s] guild=%s %.1fs peak=%s text=%s", engine, guild.id, seconds, peak, text[:80])
 
-            while not done.is_set():
+            deadline = loop.time() + seconds + 10
+            while not done.is_set() and loop.time() < deadline:
                 try:
                     await asyncio.wait_for(skip_event.wait(), timeout=0.2)
                     if voice.is_playing():
@@ -15776,9 +15852,10 @@ async def _tts_player(guild, queue, skip_event):
                 except asyncio.TimeoutError:
                     continue
             try:
-                await asyncio.wait_for(done.wait(), timeout=8)
+                await asyncio.wait_for(done.wait(), timeout=3)
             except asyncio.TimeoutError:
-                pass
+                if voice.is_playing():
+                    voice.stop()
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -15790,11 +15867,10 @@ async def _tts_player(guild, queue, skip_event):
             except Exception:
                 pass
         finally:
-            for p in (path, path + ".wav"):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def _tts_end_session(guild_id):
@@ -15858,8 +15934,9 @@ async def tts_join(member):
         return False, (
             "Voice isn't set up on the host yet. Missing packages: "
             + ", ".join(missing)
-            + "\n\nOn Wispbyte → Configuration → Packages, add: "
-            "`edge-tts` and `imageio-ffmpeg` (keep PyNaCl, davey, gTTS)."
+            + "\n\nOn the host Packages tab keep: `discord.py>=2.7`, `PyNaCl`, `davey`, `edge-tts`, "
+            "`gTTS`, `imageio-ffmpeg`. If `libopus` is listed, the host OS must provide it "
+            "(ask the host to install `libopus0` / `opus`)."
         )
     guild = member.guild
     settings = tts_get_settings(guild.id)
@@ -15868,6 +15945,18 @@ async def tts_join(member):
         need = role.mention if role else "the required role"
         return False, f"You need {need} to use TTS here."
 
+    # Stop the background rejoin loop so it cannot fight with this manual join
+    _old = _tts_rejoin_tasks.pop(guild.id, None)
+    if _old and not _old.done():
+        _old.cancel()
+    _tts_joining.add(guild.id)
+    try:
+        return await _tts_join_inner(member, channel, guild, settings)
+    finally:
+        _tts_joining.discard(guild.id)
+
+
+async def _tts_join_inner(member, channel, guild, settings):
     voice = guild.voice_client
     if (
         voice and voice.is_connected() and voice.channel
@@ -15916,7 +16005,10 @@ async def tts_join(member):
         pass
 
     # Wait briefly for the test line to play (or fail)
-    await asyncio.sleep(3.0)
+    for _ in range(16):
+        await asyncio.sleep(0.5)
+        if guild.id in _tts_last_peak or _tts_last_error.get(guild.id):
+            break
     err = _tts_last_error.get(guild.id)
     names = "on" if settings.get("say_names") else "off"
     if err:
@@ -16016,6 +16108,37 @@ async def tts_say(member, text: str):
     return True, f"📢 Queued: *{cleaned[:80]}{'…' if len(cleaned) > 80 else ''}*"
 
 
+async def tts_test(member):
+    guild = member.guild
+    voice = guild.voice_client
+    session = _tts_sessions.get(guild.id)
+    if not session or voice is None or not voice.is_connected():
+        return False, "I'm not in a voice channel. Use `/tts join` first."
+    diag = tts_diagnostics()
+    _tts_last_error.pop(guild.id, None)
+    _tts_last_peak.pop(guild.id, None)
+    try:
+        session["queue"].put_nowait("Audio test. If you can hear this, text to speech is working.")
+    except asyncio.QueueFull:
+        return False, "The queue is full. Try `/tts clear` first."
+    for _ in range(60):
+        await asyncio.sleep(0.5)
+        if _tts_last_error.get(guild.id) or (guild.id in _tts_last_peak and not voice.is_playing()):
+            break
+    err = _tts_last_error.get(guild.id)
+    peak = _tts_last_peak.get(guild.id)
+    report = (
+        f"discord.py `{diag['discord.py']}` • DAVE {'ok' if diag['dave_ok'] else '**MISSING/too old**'} • "
+        f"Opus {'ok' if diag['opus'] else '**NOT LOADED**'} • ffmpeg {'ok' if diag['ffmpeg'] else '**MISSING**'}"
+    )
+    if err:
+        return False, f"❌ Audio test failed: `{err[:200]}`\n{report}"
+    return True, (
+        f"🔊 Test clip sent (loudness {peak}/32767). If you heard nothing, the problem is the "
+        f"voice link (usually discord.py older than 2.7 / DAVE or Opus), not the TTS engine.\n{report}"
+    )
+
+
 def _tts_status_embed(guild):
     settings = tts_get_settings(guild.id)
     session = _tts_sessions.get(guild.id)
@@ -16037,6 +16160,12 @@ def _tts_status_embed(guild):
         f"**Extra text channel:** {text_ch.mention if text_ch else 'none'}",
         f"**ffmpeg:** `{tts_ffmpeg_path() or 'MISSING — add imageio-ffmpeg'}`",
     ]
+    diag = tts_diagnostics()
+    lines.append(f"**discord.py:** `{diag['discord.py']}` • **DAVE (davey):** {'ok' if diag['dave_ok'] else 'MISSING/too old'}")
+    lines.append(f"**Opus:** {'loaded' if diag['opus'] else 'NOT LOADED'}")
+    peak = _tts_last_peak.get(guild.id)
+    if peak is not None:
+        lines.append(f"**Last clip loudness:** {peak}/32767")
     if err:
         lines.append(f"**Last error:** `{err[:200]}`")
     embed = discord.Embed(
@@ -16120,6 +16249,11 @@ async def tts_clear_slash(interaction: discord.Interaction):
 @discord.app_commands.describe(text="What the bot should read")
 async def tts_say_slash(interaction: discord.Interaction, text: str):
     await _tts_slash_safe(interaction, tts_say(interaction.user, text))
+
+
+@tts_group.command(name="test", description="Play a test clip and report what's wrong if it's silent")
+async def tts_test_slash(interaction: discord.Interaction):
+    await _tts_slash_safe(interaction, tts_test(interaction.user))
 
 
 @tts_group.command(name="status", description="Show current TTS settings and status")
@@ -16438,6 +16572,8 @@ async def tts_prefix(ctx, action: str = "help", *, rest: str = None):
         return await ctx.send(embed=_tts_embed(*await tts_clear(ctx.author)))
     if action in ("say", "speak"):
         return await ctx.send(embed=_tts_embed(*await tts_say(ctx.author, rest or "")))
+    if action == "test":
+        return await ctx.send(embed=_tts_embed(*await tts_test(ctx.author)))
     if action in ("status", "settings"):
         return await ctx.send(embed=_tts_status_embed(ctx.guild))
     if action in ("voices", "voice"):
@@ -16460,7 +16596,7 @@ async def tts_prefix(ctx, action: str = "help", *, rest: str = None):
         return await ctx.send(embed=discord.Embed(
             title="🌌 Steal A Galacticrot · TTS",
             description=(
-                f"`{PREFIX}tts join` / `leave` / `skip` / `clear` / `say <text>` / `status`\n"
+                f"`{PREFIX}tts join` / `leave` / `skip` / `clear` / `say <text>` / `status` / `test`\n"
                 f"`{PREFIX}tts language <code>` · `{PREFIX}tts voices`\n"
                 "Prefer slash: `/tts help`"
             ),
