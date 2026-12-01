@@ -460,7 +460,7 @@ bot = commands.Bot(
 BOT_STARTED_AT = time.time()
 
 # Users who can NEVER use any bot command (prefix or slash), regardless of roles/admin.
-COMMAND_BANNED_USER_IDS = {1391635894045380619}
+COMMAND_BANNED_USER_IDS = {1244774065231761458}
 
 
 @bot.check
@@ -495,6 +495,21 @@ _install_view_ban()
 
 
 bot.tree.interaction_check = _slash_command_ban_check
+
+
+@bot.tree.error
+async def _on_app_command_error(interaction: discord.Interaction, error: Exception):
+    """Never let a slash command die with 'The application did not respond'."""
+    logger.exception("App command error: %s", error)
+    msg = f"Command failed: `{type(error).__name__}: {error}`"
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except Exception:
+        pass
+
 active_reminders = {}  # user_id -> list of asyncio.Task
 # Coins live in sqlite at /data/raiders.sqlite3 (hardcoded for Railway volumes).
 # Mount a volume at /data so this file survives deploys. The bot never wipes balances.
@@ -2209,15 +2224,27 @@ async def on_ready():
         logger.exception("Could not set bot presence")
     logger.info("Logged in as %s (ID %s) | Prefix: %s | Guilds: %s",
                 bot.user, getattr(bot.user, "id", "unknown"), PREFIX, len(bot.guilds))
-    # Register slash commands with Discord. Global commands may take a little
-    # while to appear for every server after the first successful sync.
-    if not getattr(bot, "_slash_commands_synced", False):
+    # Guild slash sync is instant. Global sync can lag up to ~1 hour and leave
+    # old handlers ("application did not respond"). Sync every guild on startup.
+    try:
+        total = 0
+        for g in list(bot.guilds):
+            try:
+                synced = await bot.tree.sync(guild=g)
+                total += len(synced)
+                logger.info("Synced %s slash commands to guild %s (%s)", len(synced), g.id, g.name)
+            except Exception:
+                logger.exception("Guild slash sync failed for %s", getattr(g, "id", "?"))
+        # Also push a global copy (propagates slowly; guild sync is what matters)
         try:
-            synced_commands = await bot.tree.sync()
-            bot._slash_commands_synced = True
-            logger.info("Synced %s application (slash) commands.", len(synced_commands))
+            global_synced = await bot.tree.sync()
+            logger.info("Global slash sync: %s commands", len(global_synced))
         except Exception:
-            logger.exception("Could not sync application (slash) commands")
+            logger.exception("Global slash sync failed")
+        bot._slash_commands_synced = True
+        logger.info("Slash sync done (guild command copies: %s)", total)
+    except Exception:
+        logger.exception("Could not sync application (slash) commands")
     if not intents.message_content:
         logger.error("Message Content Intent is disabled in code; prefix commands cannot work.")
     logger.info("Prefix commands require Message Content Intent enabled in the Discord Developer Portal.")
@@ -16049,27 +16076,24 @@ async def tts_say_slash(interaction: discord.Interaction, text: str):
 
 @tts_group.command(name="status", description="Show current TTS settings and status")
 async def tts_status_slash(interaction: discord.Interaction):
+    # Answer Discord IMMEDIATELY so it never shows "did not respond"
     try:
-        if not interaction.response.is_done():
-            await interaction.response.defer()
+        await interaction.response.defer()
     except Exception:
-        pass
+        try:
+            await interaction.response.send_message("Loading status…", ephemeral=True)
+        except Exception:
+            return
     try:
         embed = _tts_status_embed(interaction.guild)
-        if interaction.response.is_done():
-            await interaction.followup.send(embed=embed)
-        else:
-            await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
     except Exception as e:
         logger.exception("TTS status failed")
-        err = _tts_embed(False, f"Status failed: `{type(e).__name__}: {e}`")
         try:
-            if interaction.response.is_done():
-                await interaction.followup.send(embed=err, ephemeral=True)
-            else:
-                await interaction.response.send_message(embed=err, ephemeral=True)
+            await interaction.followup.send(f"Status failed: `{type(e).__name__}: {e}`", ephemeral=True)
         except Exception:
             pass
+
 
 
 @tts_group.command(name="language", description="Change the voice language / accent")
