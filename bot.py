@@ -15440,6 +15440,7 @@ TTS_DEFAULTS = {
     "require_voice": False,
     "text_channel_id": None,
     "max_repeated": 3,
+    "autojoin": True,  # join a voice channel on its own when a member joins it
 }
 # Map short codes -> (edge voice, gTTS lang, gTTS tld, label)
 TTS_VOICES = {
@@ -15481,6 +15482,53 @@ try:
     db.commit()
 except Exception:
     logger.exception("Could not create tts_sticky table")
+
+# Per-person voice/accent: (guild_id, user_id) -> key of TTS_VOICES. Only that person's messages use it.
+_tts_user_lang = {}
+try:
+    db.execute("""CREATE TABLE IF NOT EXISTS tts_user_lang (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        voice_key TEXT NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
+    db.commit()
+    for _g, _u, _k in db.execute("SELECT guild_id, user_id, voice_key FROM tts_user_lang").fetchall():
+        _tts_user_lang[(int(_g), int(_u))] = _k
+except Exception:
+    logger.exception("Could not set up tts_user_lang")
+
+
+def _tts_user_lang_set(guild_id, user_id, key):
+    try:
+        if key is None:
+            _tts_user_lang.pop((guild_id, user_id), None)
+            db.execute("DELETE FROM tts_user_lang WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+        else:
+            _tts_user_lang[(guild_id, user_id)] = key
+            db.execute(
+                "INSERT INTO tts_user_lang(guild_id, user_id, voice_key) VALUES(?,?,?) "
+                "ON CONFLICT(guild_id, user_id) DO UPDATE SET voice_key=excluded.voice_key",
+                (guild_id, user_id, key),
+            )
+        db.commit()
+    except Exception:
+        logger.exception("tts_user_lang save failed")
+
+
+def _tts_pack(text, guild_id, user_id):
+    """Queue item: the text plus that person's own voice key (or None for the default)."""
+    return {"text": text, "key": _tts_user_lang.get((guild_id, user_id))}
+
+
+def _tts_apply_user_voice(settings, key):
+    if not key or key not in TTS_VOICES:
+        return settings
+    edge_v, lang, tld, _label = TTS_VOICES[key]
+    merged = dict(settings)
+    merged["voice"], merged["language"], merged["tld"] = edge_v, lang, tld
+    return merged
+
 
 _tts_manual_leave = set()  # guild_ids that explicitly left — do not auto-rejoin
 _tts_rejoin_tasks = {}  # guild_id -> asyncio.Task
@@ -15755,25 +15803,11 @@ def tts_clean_text(text, settings=None):
 
 
 async def _tts_synthesize(text, path, settings):
-    """Write MP3 to path. Prefer edge-tts; fall back to gTTS."""
+    """Write MP3 to path. Prefer gTTS (the classic Google voice; the selected language is
+    used as an ACCENT on the same English text). Fall back to edge-tts."""
     import importlib.util
     voice = settings.get("voice") or "en-US-JennyNeural"
     errors = []
-    # edge-tts
-    if importlib.util.find_spec("edge_tts") is not None:
-        try:
-            import edge_tts
-            communicate = edge_tts.Communicate(text, voice)
-            await communicate.save(path)
-            if os.path.isfile(path) and os.path.getsize(path) > 64:
-                return "edge-tts"
-            errors.append("edge-tts wrote empty file")
-        except Exception as e:
-            logger.exception("edge-tts failed")
-            errors.append(f"edge-tts: {type(e).__name__}: {e}")
-    else:
-        errors.append("edge-tts not installed")
-    # gTTS fallback
     if importlib.util.find_spec("gtts") is not None:
         try:
             def _gtts():
@@ -15785,7 +15819,7 @@ async def _tts_synthesize(text, path, settings):
                     slow=False,
                     timeout=20,
                 ).save(path)
-            await asyncio.to_thread(_gtts)
+            await asyncio.wait_for(asyncio.to_thread(_gtts), timeout=30)
             if os.path.isfile(path) and os.path.getsize(path) > 64:
                 return "gTTS"
             errors.append("gTTS wrote empty file")
@@ -15794,6 +15828,19 @@ async def _tts_synthesize(text, path, settings):
             errors.append(f"gTTS: {type(e).__name__}: {e}")
     else:
         errors.append("gTTS not installed")
+    if importlib.util.find_spec("edge_tts") is not None:
+        try:
+            import edge_tts
+            communicate = edge_tts.Communicate(text, voice)
+            await asyncio.wait_for(communicate.save(path), timeout=30)
+            if os.path.isfile(path) and os.path.getsize(path) > 64:
+                return "edge-tts"
+            errors.append("edge-tts wrote empty file")
+        except Exception as e:
+            logger.exception("edge-tts failed")
+            errors.append(f"edge-tts: {type(e).__name__}: {e}")
+    else:
+        errors.append("edge-tts not installed")
     raise RuntimeError(" | ".join(errors) if errors else "TTS engine failed")
 
 
@@ -15935,7 +15982,13 @@ async def _tts_player(guild, queue, skip_event):
     import tempfile
     loop = asyncio.get_running_loop()
     while True:
-        text = await queue.get()
+        item = await queue.get()
+        if isinstance(item, dict):
+            text, user_key = item.get("text") or "", item.get("key")
+        else:
+            text, user_key = str(item), None
+        if not text:
+            continue
         voice = guild.voice_client
         waited = 0.0
         while (voice is None or not voice.is_connected()) and waited < 15:
@@ -15946,7 +15999,7 @@ async def _tts_player(guild, queue, skip_event):
             logger.warning("TTS drop (not connected): %s", text[:80])
             _tts_last_error[guild.id] = "not connected to voice when trying to speak"
             continue
-        settings = tts_get_settings(guild.id)
+        settings = _tts_apply_user_voice(tts_get_settings(guild.id), user_key)
         handle, path = tempfile.mkstemp(suffix=".mp3")
         os.close(handle)
         try:
@@ -16144,28 +16197,13 @@ async def _tts_join_inner(member, channel, guild, settings):
     session = _tts_ensure_session(guild, channel.id)
     # Clear previous error and prove audio works
     _tts_last_error.pop(guild.id, None)
-    try:
-        session["queue"].put_nowait("TTS connected.")
-    except asyncio.QueueFull:
-        pass
-
-    # Wait briefly for the test line to play (or fail)
-    for _ in range(16):
-        await asyncio.sleep(0.5)
-        if guild.id in _tts_last_peak or _tts_last_error.get(guild.id):
-            break
-    err = _tts_last_error.get(guild.id)
+    # TTS is live as soon as the bot is in the channel; nothing is spoken on join.
     names = "on" if settings.get("say_names") else "off"
-    if err:
-        return True, (
-            f"✅ 🔊 Joined {channel.mention}, but **audio failed**: `{err[:180]}`\n"
-            f"Check host packages (`edge-tts`, `imageio-ffmpeg`) and console logs.\n"
-            f"Language: **{_tts_voice_label(settings)}** • `/tts status` for details."
-        )
+    mine = _tts_user_lang.get((guild.id, member.id))
+    voice_name = TTS_VOICES[mine][3] if mine in TTS_VOICES else _tts_voice_label(settings)
     return True, (
-        f"✅ 🔊 Joined {channel.mention}. I'll read everything sent in {channel.mention} out loud "
-        f"(this voice channel's chat, and I'll follow if I get moved).\n"
-        f"Language: **{_tts_voice_label(settings)}** • Names: **{names}** • `/tts leave` to stop."
+        f"✅ 🔊 Joined {channel.mention}. Just type in {channel.mention} and I'll read it out loud.\n"
+        f"Your voice: **{voice_name}** • Names: **{names}** • `{PREFIX}tts language <code>` to change yours • `/tts leave` to stop."
     )
 
 
@@ -16249,7 +16287,7 @@ async def tts_say(member, text: str):
         return False, "The queue is full. Wait a bit or `/tts clear`."
     name = tts_spoken_name(guild.id, member) if settings.get("say_names") else None
     spoken = f"{name} says {cleaned}" if name else cleaned
-    session["queue"].put_nowait(spoken)
+    session["queue"].put_nowait(_tts_pack(spoken, guild.id, member.id))
     return True, f"📢 Queued: *{cleaned[:80]}{'…' if len(cleaned) > 80 else ''}*"
 
 
@@ -16303,7 +16341,7 @@ async def tts_test(member):
     _tts_last_error.pop(guild.id, None)
     _tts_last_peak.pop(guild.id, None)
     try:
-        session["queue"].put_nowait("Audio test. If you can hear this, text to speech is working.")
+        session["queue"].put_nowait(_tts_pack("Audio test. If you can hear this, text to speech is working.", guild.id, member.id))
     except asyncio.QueueFull:
         return False, "The queue is full. Try `/tts clear` first."
     for _ in range(90):
@@ -16469,22 +16507,31 @@ async def tts_status_slash(interaction: discord.Interaction):
 
 
 
-@tts_group.command(name="language", description="Change the voice language / accent")
-@discord.app_commands.describe(voice="Language code, e.g. en-us, en-uk, es, fr, ja")
+def _tts_set_my_language(guild_id, user_id, raw):
+    """Shared by slash + prefix. Changes ONLY this person's voice."""
+    key = (raw or "").strip().lower().replace("_", "-")
+    if key in ("", "show", "current"):
+        mine = _tts_user_lang.get((guild_id, user_id))
+        label = TTS_VOICES[mine][3] if mine in TTS_VOICES else "default (English US)"
+        return True, f"🗣️ Your TTS voice is **{label}**. Use `{PREFIX}tts voices` to see the options."
+    if key in ("reset", "default", "off", "none"):
+        _tts_user_lang_set(guild_id, user_id, None)
+        return True, "🗣️ Your TTS voice is back to the default. This only affected you."
+    if key not in TTS_VOICES:
+        sample = ", ".join(list(TTS_VOICES.keys())[:12]) + ", …"
+        return False, f"Unknown voice `{raw}`. Try: {sample}\nUse `{PREFIX}tts voices` for the full list."
+    _tts_user_lang_set(guild_id, user_id, key)
+    return True, (
+        f"🗣️ Your TTS voice is now **{TTS_VOICES[key][3]}** (`{key}`). I'll still read English, just "
+        f"with that accent — and only **your** messages change, nobody else's."
+    )
+
+
+@tts_group.command(name="language", description="Change YOUR voice accent (only affects your messages)")
+@discord.app_commands.describe(voice="Language code, e.g. en-us, en-uk, es, fr, ja — or 'reset'")
 async def tts_language_slash(interaction: discord.Interaction, voice: str):
     async def _run():
-        if not _tts_staff_only(interaction.user):
-            return False, "Only staff can change the TTS language."
-        key = voice.strip().lower().replace("_", "-")
-        if key not in TTS_VOICES:
-            sample = ", ".join(list(TTS_VOICES.keys())[:12]) + ", …"
-            return False, f"Unknown voice `{voice}`. Try: {sample}\nUse `/tts voices` for the full list."
-        edge_v, lang, tld, label = TTS_VOICES[key]
-        settings = tts_get_settings(interaction.guild_id)
-        settings["voice"] = edge_v
-        settings["language"] = lang
-        settings["tld"] = tld
-        return True, f"🗣️ TTS language set to **{label}** (`{key}`)."
+        return _tts_set_my_language(interaction.guild_id, interaction.user.id, voice)
     await _tts_slash_safe(interaction, _run())
 
 
@@ -16503,6 +16550,22 @@ async def tts_language_autocomplete(interaction: discord.Interaction, current: s
             for key, (_, _, _, label) in list(TTS_VOICES.items())[:25]
         ]
     return choices
+
+
+@tts_group.command(name="autojoin", description="Join voice channels automatically when someone joins")
+@discord.app_commands.describe(enabled="Turn auto-join on or off")
+@discord.app_commands.choices(enabled=[
+    discord.app_commands.Choice(name="on", value="on"),
+    discord.app_commands.Choice(name="off", value="off"),
+])
+async def tts_autojoin_slash(interaction: discord.Interaction, enabled: discord.app_commands.Choice[str]):
+    async def _run():
+        if not _tts_staff_only(interaction.user):
+            return False, "Only staff can change this setting."
+        on = enabled.value == "on"
+        tts_get_settings(interaction.guild_id)["autojoin"] = on
+        return True, f"Auto-join is now **{'on' if on else 'off'}**."
+    await _tts_slash_safe(interaction, _run())
 
 
 @tts_group.command(name="names", description="Say who sent each message (\"Name says …\")")
@@ -16773,22 +16836,22 @@ async def tts_prefix(ctx, action: str = "help", *, rest: str = None):
             title="🌌 Steal A Galacticrot · TTS Voices",
             description="\n".join(lines), color=GALAXY_ACCENT,
         ))
-    if action in ("language", "lang"):
+    if action == "autojoin":
         if not _tts_staff_only(ctx.author):
-            return await ctx.send(embed=_tts_embed(False, "Only staff can change the TTS language."))
-        key = (rest or "").strip().lower().replace("_", "-")
-        if key not in TTS_VOICES:
-            return await ctx.send(embed=_tts_embed(False, f"Unknown voice. Use `{PREFIX}tts voices`."))
-        edge_v, lang, tld, label = TTS_VOICES[key]
-        s = tts_get_settings(ctx.guild.id)
-        s["voice"], s["language"], s["tld"] = edge_v, lang, tld
-        return await ctx.send(embed=_tts_embed(True, f"Language set to **{label}**."))
+            return await ctx.send(embed=_tts_embed(False, "Only staff can change this setting."))
+        val = (rest or "").strip().lower()
+        if val not in ("on", "off"):
+            return await ctx.send(embed=_tts_embed(False, f"Use `{PREFIX}tts autojoin on` or `off`."))
+        tts_get_settings(ctx.guild.id)["autojoin"] = (val == "on")
+        return await ctx.send(embed=_tts_embed(True, f"Auto-join is now **{val}**."))
+    if action in ("language", "lang", "accent"):
+        return await ctx.send(embed=_tts_embed(*_tts_set_my_language(ctx.guild.id, ctx.author.id, rest or "")))
     if action == "help":
         return await ctx.send(embed=discord.Embed(
             title="🌌 Steal A Galacticrot · TTS",
             description=(
                 f"`{PREFIX}tts join` / `leave` / `skip` / `clear` / `say <text>` / `status` / `test`\n"
-                f"`{PREFIX}tts language <code>` · `{PREFIX}tts voices`\n"
+                f"`{PREFIX}tts language <code>` · `{PREFIX}tts voices` · `{PREFIX}tts autojoin on|off`\n"
                 "Prefer slash: `/tts help`"
             ),
             color=GALAXY_ACCENT,
@@ -16852,7 +16915,7 @@ def _tts_queue_message(message):
     else:
         spoken = text
     try:
-        session["queue"].put_nowait(spoken)
+        session["queue"].put_nowait(_tts_pack(spoken, message.guild.id, message.author.id))
         logger.info("TTS queued guild=%s: %s", message.guild.id, spoken[:80])
     except asyncio.QueueFull:
         pass
@@ -16863,6 +16926,51 @@ async def _tts_message_listener(message):
         _tts_queue_message(message)
     except Exception:
         logger.exception("TTS message listener error")
+
+
+async def _tts_autojoin_check(member, before, after):
+    """A human joined a voice channel: hop in on our own so their chat gets read."""
+    try:
+        if member.bot or after.channel is None:
+            return
+        if before.channel is not None and before.channel.id == after.channel.id:
+            return  # mute/deafen/etc, not a join
+        guild = member.guild
+        settings = tts_get_settings(guild.id)
+        if not settings.get("autojoin", True):
+            return
+        if guild.id in _tts_manual_leave or guild.id in _tts_joining or guild.id in _tts_self_reconnect:
+            return
+        if not _tts_can_use(member, settings) and not is_staff_member(member):
+            return
+        channel = after.channel
+        voice = guild.voice_client
+        if voice and voice.is_connected():
+            current = voice.channel
+            # Already somewhere with people in it -> stay put
+            if current is None or any(not m.bot for m in current.members):
+                return
+            if current.id == channel.id:
+                return
+        perms = channel.permissions_for(guild.me)
+        if not (perms.view_channel and perms.connect and perms.speak):
+            return
+        if tts_missing_requirements():
+            return
+        task = _tts_rejoin_tasks.pop(guild.id, None)
+        if task and not task.done():
+            task.cancel()
+        _tts_joining.add(guild.id)
+        try:
+            if not await _tts_connect_channel(guild, channel):
+                return
+            _tts_sticky_save(guild.id, channel.id)
+            _tts_ensure_session(guild, channel.id)
+            logger.info("TTS auto-joined %s in guild %s", channel.id, guild.id)
+        finally:
+            _tts_joining.discard(guild.id)
+    except Exception:
+        logger.exception("TTS autojoin failed")
 
 
 async def _tts_voice_listener(member, before, after):
@@ -16877,6 +16985,7 @@ async def _tts_voice_listener(member, before, after):
     if bot.user is None:
         return
     if member.id != bot.user.id:
+        await _tts_autojoin_check(member, before, after)
         return
     if guild.id in _tts_self_reconnect:
         return
