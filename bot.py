@@ -15528,6 +15528,17 @@ def _tts_needs_name(guild_id, user_id):
     return not (last and last[0] == user_id and now - last[1] < _TTS_NAME_GAP)
 
 
+async def _tts_announce(channel, text):
+    """Post a short text note in the voice channel's own chat (never spoken aloud)."""
+    try:
+        me = channel.guild.me
+        if me is not None and not channel.permissions_for(me).send_messages:
+            return
+        await channel.send(f"🔊 {text}", delete_after=60)
+    except Exception:
+        pass
+
+
 def _tts_pack(text, guild_id, user_id):
     """Queue item: the text plus that person's own voice key (or None for the default)."""
     return {"text": text, "key": _tts_user_lang.get((guild_id, user_id))}
@@ -15819,6 +15830,7 @@ def tts_clean_text(text, settings=None):
 
 
 _tts_engine_info = {"engine": None, "gtts_error": None}
+_tts_gtts_skip_until = 0.0  # after a gTTS failure, go straight to edge-tts for a while
 
 
 async def _tts_synthesize(text, path, settings):
@@ -15827,7 +15839,10 @@ async def _tts_synthesize(text, path, settings):
     import importlib.util
     voice = settings.get("voice") or "en-US-JennyNeural"
     errors = []
-    if importlib.util.find_spec("gtts") is not None:
+    global _tts_gtts_skip_until
+    if importlib.util.find_spec("gtts") is not None and time.time() < _tts_gtts_skip_until:
+        errors.append("gTTS skipped (failed recently)")
+    elif importlib.util.find_spec("gtts") is not None:
         try:
             def _gtts():
                 from gtts import gTTS
@@ -15836,9 +15851,9 @@ async def _tts_synthesize(text, path, settings):
                     lang=settings.get("language", "en"),
                     tld=settings.get("tld", "us"),
                     slow=False,
-                    timeout=20,
+                    timeout=6,
                 ).save(path)
-            await asyncio.wait_for(asyncio.to_thread(_gtts), timeout=30)
+            await asyncio.wait_for(asyncio.to_thread(_gtts), timeout=8)
             if os.path.isfile(path) and os.path.getsize(path) > 64:
                 _tts_engine_info.update(engine="gTTS", gtts_error=None)
                 return "gTTS"
@@ -15847,13 +15862,14 @@ async def _tts_synthesize(text, path, settings):
             logger.exception("gTTS failed")
             errors.append(f"gTTS: {type(e).__name__}: {e}")
             _tts_engine_info["gtts_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            _tts_gtts_skip_until = time.time() + 120
     else:
         errors.append("gTTS not installed")
     if importlib.util.find_spec("edge_tts") is not None:
         try:
             import edge_tts
             communicate = edge_tts.Communicate(text, voice)
-            await asyncio.wait_for(communicate.save(path), timeout=30)
+            await asyncio.wait_for(communicate.save(path), timeout=12)
             if os.path.isfile(path) and os.path.getsize(path) > 64:
                 _tts_engine_info["engine"] = "edge-tts (fallback)"
                 return "edge-tts"
@@ -15967,130 +15983,120 @@ async def _tts_wait_dave(voice, timeout):
     return False
 
 
+_tts_dave_checked = {}  # guild_id -> id() of the voice client we already waited on
+
+
 async def _tts_ensure_dave(guild, voice):
-    """Discord drops our audio unless the DAVE encryption session is ready.
-    Wait for it; if it never gets ready, reconnect voice once to rebuild it."""
-    if await _tts_wait_dave(voice, 6):
+    """Give the encryption session a brief moment ONCE per connection; never block later clips."""
+    if _tts_dave_checked.get(guild.id) == id(voice):
         return voice
-    loop = asyncio.get_running_loop()
-    last = _tts_dave_retry_at.get(guild.id, -999)
-    if loop.time() - last < 90:
-        return voice
-    _tts_dave_retry_at[guild.id] = loop.time()
-    channel = voice.channel
-    logger.warning("TTS: DAVE not ready in guild %s, reconnecting voice to rebuild it", guild.id)
-    _tts_self_reconnect.add(guild.id)
+    _tts_dave_checked[guild.id] = id(voice)
+    if not await _tts_wait_dave(voice, 2.0):
+        logger.warning("TTS: DAVE not reported ready in guild %s (playing anyway)", guild.id)
+    return voice
+
+
+async def _tts_prepare(guild, item):
+    """Turn a queue item into ready-to-play PCM (runs while the previous clip is still playing)."""
+    import tempfile
+    if isinstance(item, dict):
+        text, user_key = item.get("text") or "", item.get("key")
+    else:
+        text, user_key = str(item), None
+    if not text:
+        return None
+    settings = _tts_apply_user_voice(tts_get_settings(guild.id), user_key)
+    handle, path = tempfile.mkstemp(suffix=".mp3")
+    os.close(handle)
     try:
-        try:
-            await voice.disconnect(force=True)
-        except Exception:
-            pass
-        await asyncio.sleep(2.0)
-        if not await _tts_connect_channel(guild, channel):
-            raise RuntimeError("could not reconnect voice to rebuild encryption")
-        voice = guild.voice_client
-        await asyncio.sleep(1.0)
-        if voice is not None and await _tts_wait_dave(voice, 10):
-            logger.info("TTS: DAVE ready after reconnect (guild %s)", guild.id)
-        else:
-            logger.error("TTS: DAVE STILL not ready after reconnect (guild %s)", guild.id)
-            _tts_last_error[guild.id] = "voice encryption (DAVE) never became ready, even after reconnect"
+        engine = await _tts_synthesize(text, path, settings)
+        pcm = await _tts_decode_pcm(path)
     finally:
-        _tts_self_reconnect.discard(guild.id)
-    return guild.voice_client
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    if len(pcm) < _TTS_FRAME * 5:
+        raise RuntimeError("decoded audio is empty/too short")
+    peak = await asyncio.to_thread(_tts_pcm_peak, pcm)
+    _tts_last_peak[guild.id] = peak
+    if peak < 40:
+        raise RuntimeError(f"synthesized audio is silent (peak {peak}); TTS engine returned no sound")
+    pcm = await asyncio.to_thread(_tts_normalize_pcm, pcm)
+    return {"pcm": _tts_pad_pcm(pcm), "engine": engine, "peak": peak, "text": text}
 
 
 async def _tts_player(guild, queue, skip_event):
-    import tempfile
     loop = asyncio.get_running_loop()
-    while True:
-        item = await queue.get()
-        if isinstance(item, dict):
-            text, user_key = item.get("text") or "", item.get("key")
-        else:
-            text, user_key = str(item), None
-        if not text:
-            continue
-        voice = guild.voice_client
-        waited = 0.0
-        while (voice is None or not voice.is_connected()) and waited < 15:
-            await asyncio.sleep(0.5)
-            waited += 0.5
+    pending = None  # look-ahead: next clip is built while the current one plays
+    try:
+        while True:
+            if pending is None:
+                item = await queue.get()
+                pending = asyncio.create_task(_tts_prepare(guild, item))
+            current, pending = pending, None
             voice = guild.voice_client
-        if voice is None or not voice.is_connected():
-            logger.warning("TTS drop (not connected): %s", text[:80])
-            _tts_last_error[guild.id] = "not connected to voice when trying to speak"
-            continue
-        settings = _tts_apply_user_voice(tts_get_settings(guild.id), user_key)
-        handle, path = tempfile.mkstemp(suffix=".mp3")
-        os.close(handle)
-        try:
-            engine = await _tts_synthesize(text, path, settings)
-            pcm = await _tts_decode_pcm(path)
-            if len(pcm) < _TTS_FRAME * 5:
-                raise RuntimeError("decoded audio is empty/too short")
-            peak = await asyncio.to_thread(_tts_pcm_peak, pcm)
-            _tts_last_peak[guild.id] = peak
-            if peak < 40:
-                raise RuntimeError(f"synthesized audio is silent (peak {peak}); TTS engine returned no sound")
-            pcm = await asyncio.to_thread(_tts_normalize_pcm, pcm)
-            pcm = _tts_pad_pcm(pcm)
-            seconds = len(pcm) / (_TTS_FRAME * 50)
-
-            # voice may have been replaced while we were synthesizing
-            voice = guild.voice_client
-            if voice is None or not voice.is_connected():
-                raise RuntimeError("voice connection dropped before playback")
-            voice = await _tts_ensure_dave(guild, voice)
-            if voice is None or not voice.is_connected():
-                raise RuntimeError("voice connection dropped while rebuilding encryption")
-            if voice.is_playing():
-                voice.stop()
-                await asyncio.sleep(0.15)
-
-            done = asyncio.Event()
-            skip_event.clear()
-
-            def finished(error):
-                if error:
-                    logger.error("TTS playback error: %s", error)
-                    _tts_last_error[guild.id] = f"playback: {error}"
-                loop.call_soon_threadsafe(done.set)
-
-            source = discord.PCMAudio(io.BytesIO(pcm))
-            voice.play(source, after=finished)
-            logger.info("TTS [%s] guild=%s %.1fs peak=%s text=%s", engine, guild.id, seconds, peak, text[:80])
-
-            deadline = loop.time() + seconds + 10
-            while not done.is_set() and loop.time() < deadline:
-                try:
-                    await asyncio.wait_for(skip_event.wait(), timeout=0.2)
-                    if voice.is_playing():
-                        voice.stop()
-                    skip_event.clear()
-                    break
-                except asyncio.TimeoutError:
-                    continue
             try:
-                await asyncio.wait_for(done.wait(), timeout=3)
-            except asyncio.TimeoutError:
+                ready = await current
+                if ready is None:
+                    continue
+                waited = 0.0
+                while (voice is None or not voice.is_connected()) and waited < 15:
+                    await asyncio.sleep(0.25)
+                    waited += 0.25
+                    voice = guild.voice_client
+                if voice is None or not voice.is_connected():
+                    raise RuntimeError("not connected to voice when trying to speak")
+                voice = await _tts_ensure_dave(guild, voice)
                 if voice.is_playing():
                     voice.stop()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.exception("TTS failed: %s", text[:80])
-            _tts_last_error[guild.id] = f"{type(e).__name__}: {e}"
-            try:
-                if voice and voice.is_playing():
-                    voice.stop()
-            except Exception:
-                pass
-        finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+                    await asyncio.sleep(0.1)
+
+                done = asyncio.Event()
+                skip_event.clear()
+
+                def finished(error):
+                    if error:
+                        logger.error("TTS playback error: %s", error)
+                        _tts_last_error[guild.id] = f"playback: {error}"
+                    loop.call_soon_threadsafe(done.set)
+
+                pcm = ready["pcm"]
+                seconds = len(pcm) / (_TTS_FRAME * 50)
+                voice.play(discord.PCMAudio(io.BytesIO(pcm)), after=finished)
+                logger.info("TTS [%s] guild=%s %.1fs peak=%s text=%s",
+                            ready["engine"], guild.id, seconds, ready["peak"], ready["text"][:80])
+
+                deadline = loop.time() + seconds + 10
+                while not done.is_set() and loop.time() < deadline:
+                    if pending is None and not queue.empty():
+                        pending = asyncio.create_task(_tts_prepare(guild, queue.get_nowait()))
+                    try:
+                        await asyncio.wait_for(skip_event.wait(), timeout=0.1)
+                        if voice.is_playing():
+                            voice.stop()
+                        skip_event.clear()
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+                try:
+                    await asyncio.wait_for(done.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    if voice.is_playing():
+                        voice.stop()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.exception("TTS failed")
+                _tts_last_error[guild.id] = f"{type(e).__name__}: {e}"
+                try:
+                    if voice and voice.is_playing():
+                        voice.stop()
+                except Exception:
+                    pass
+    finally:
+        if pending is not None:
+            pending.cancel()
 
 
 def _tts_end_session(guild_id):
@@ -16220,6 +16226,7 @@ async def _tts_join_inner(member, channel, guild, settings):
     # Clear previous error and prove audio works
     _tts_last_error.pop(guild.id, None)
     # TTS is live as soon as the bot is in the channel; nothing is spoken on join.
+    asyncio.create_task(_tts_announce(channel, "I joined, so I'm reading this voice channel's chat now."))
     names = "on" if settings.get("say_names") else "off"
     mine = _tts_user_lang.get((guild.id, member.id))
     voice_name = TTS_VOICES[mine][3] if mine in TTS_VOICES else _tts_voice_label(settings)
@@ -17030,6 +17037,7 @@ async def _tts_autojoin_check(member, before, after):
                 return
             _tts_sticky_save(guild.id, channel.id)
             logger.info("TTS auto-joined %s in guild %s", channel.id, guild.id)
+            asyncio.create_task(_tts_announce(channel, "I joined, so I'm reading this voice channel's chat now."))
         finally:
             _tts_joining.discard(guild.id)
     except Exception:
@@ -17056,8 +17064,11 @@ async def _tts_voice_listener(member, before, after):
     if after.channel is not None:
         session = _tts_sessions.get(guild.id)
         if session:
+            moved = session.get("channel_id") != after.channel.id
             session["channel_id"] = after.channel.id
             _tts_sticky_save(guild.id, after.channel.id)
+            if moved:
+                asyncio.create_task(_tts_announce(after.channel, "I moved here, so I'm reading this voice channel's chat now."))
         return
     # after.channel is None → bot left voice
     if guild.id in _tts_manual_leave:
