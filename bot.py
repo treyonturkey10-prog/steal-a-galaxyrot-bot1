@@ -15516,6 +15516,18 @@ def _tts_user_lang_set(guild_id, user_id, key):
         logger.exception("tts_user_lang save failed")
 
 
+_tts_last_speaker = {}  # guild_id -> (user_id, time of their last read message)
+_TTS_NAME_GAP = 120  # seconds of quiet after which a name is announced again
+
+
+def _tts_needs_name(guild_id, user_id):
+    """Say "<name> says" only when the speaker changes (or after a pause)."""
+    now = time.time()
+    last = _tts_last_speaker.get(guild_id)
+    _tts_last_speaker[guild_id] = (user_id, now)
+    return not (last and last[0] == user_id and now - last[1] < _TTS_NAME_GAP)
+
+
 def _tts_pack(text, guild_id, user_id):
     """Queue item: the text plus that person's own voice key (or None for the default)."""
     return {"text": text, "key": _tts_user_lang.get((guild_id, user_id))}
@@ -16295,7 +16307,9 @@ async def tts_say(member, text: str):
         return False, "That message can't be read (blocked content)."
     if session["queue"].full():
         return False, "The queue is full. Wait a bit or `/clear`."
-    name = tts_spoken_name(guild.id, member) if settings.get("say_names") else None
+    name = tts_spoken_name(guild.id, member) if (
+        settings.get("say_names") and _tts_needs_name(guild.id, member.id)
+    ) else None
     spoken = f"{name} says {cleaned}" if name else cleaned
     session["queue"].put_nowait(_tts_pack(spoken, guild.id, member.id))
     return True, f"📢 Queued: *{cleaned[:80]}{'…' if len(cleaned) > 80 else ''}*"
@@ -16957,7 +16971,7 @@ def _tts_queue_message(message):
     text = tts_clean_text(content, settings)
     if not text or session["queue"].full():
         return
-    if settings.get("say_names"):
+    if settings.get("say_names") and _tts_needs_name(message.guild.id, message.author.id):
         name = tts_clean_text(tts_spoken_name(message.guild.id, message.author), settings) or "Someone"
         spoken = f"{name} says {text}"
     else:
