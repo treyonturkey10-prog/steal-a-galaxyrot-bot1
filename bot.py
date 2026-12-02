@@ -15925,6 +15925,7 @@ bot.add_listener(_arrows_on_ready, "on_ready")
 #  TEXT TO SPEECH — Steal A Galacticrot / Galaxy
 #  Engine: edge-tts (primary) with gTTS fallback. Needs ffmpeg/imageio-ffmpeg.
 #  Host packages: discord.py PyNaCl davey edge-tts gTTS imageio-ffmpeg python-dotenv
+#  Optional (only for /set target_lang translation): deep-translator
 # #############################################################################
 TTS_MAX_CHARS = 250
 TTS_QUEUE_LIMIT = 20
@@ -15938,7 +15939,8 @@ TTS_DEFAULTS = {
     "required_prefix": None,
     "bot_ignore": True,
     "skip_emoji": True,
-    "require_voice": False,
+    "require_voice": True,   # only read people who are in the voice channel (/set require_voice)
+    "target_lang": None,     # translate every message into this language (/set target_lang)
     "text_channel_id": None,
     "max_repeated": 3,
     "autojoin": False,  # OFF on every restart; turn on with /set autojoin
@@ -16039,6 +16041,190 @@ def _tts_user_lang_set(guild_id, user_id, key):
         logger.exception("tts_user_lang save failed")
 
 
+# ---- more TTS persistence: settings, nicknames, per-person speed, blocked people, pronunciations ----
+_tts_saved_settings = {}   # guild_id -> settings loaded from the database
+_tts_user_speed = {}       # (guild_id, user_id) -> voice speed 0.5-2.0 (missing = normal)
+_tts_banned = set()        # {(guild_id, user_id)} people blocked from TTS
+_tts_pronounce = {}        # guild_id -> {word (lowercase): how to say it}
+_tts_now = {}              # guild_id -> text being spoken right now
+_tts_last_item = {}        # guild_id -> last queue item that was spoken (for /replay)
+
+
+def _tts_db_run(sql, params=()):
+    try:
+        db.execute(sql, params)
+        db.commit()
+    except Exception:
+        logger.exception("TTS database write failed: %s", sql[:60])
+
+
+try:
+    db.execute("""CREATE TABLE IF NOT EXISTS tts_guild_settings (
+        guild_id INTEGER PRIMARY KEY,
+        data TEXT NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS tts_nicks (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS tts_user_speed (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        speed REAL NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS tts_banned (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS tts_pronounce (
+        guild_id INTEGER NOT NULL,
+        word TEXT NOT NULL,
+        say_as TEXT NOT NULL,
+        PRIMARY KEY (guild_id, word)
+    )""")
+    db.commit()
+    for _g, _d in db.execute("SELECT guild_id, data FROM tts_guild_settings").fetchall():
+        try:
+            _tts_saved_settings[int(_g)] = json.loads(_d)
+        except Exception:
+            pass
+    for _g, _u, _n in db.execute("SELECT guild_id, user_id, name FROM tts_nicks").fetchall():
+        _tts_nicks[(int(_g), int(_u))] = _n
+    for _g, _u, _sp in db.execute("SELECT guild_id, user_id, speed FROM tts_user_speed").fetchall():
+        _tts_user_speed[(int(_g), int(_u))] = float(_sp)
+    for _g, _u in db.execute("SELECT guild_id, user_id FROM tts_banned").fetchall():
+        _tts_banned.add((int(_g), int(_u)))
+    for _g, _w, _a in db.execute("SELECT guild_id, word, say_as FROM tts_pronounce").fetchall():
+        _tts_pronounce.setdefault(int(_g), {})[_w] = _a
+except Exception:
+    logger.exception("Could not set up the extra TTS tables")
+
+
+def _tts_settings_save(guild_id):
+    """Save this server's TTS settings (autojoin is deliberately never saved: it starts OFF every restart)."""
+    st = _tts_settings.get(guild_id)
+    if st is None:
+        return
+    try:
+        payload = json.dumps({k: v for k, v in st.items() if k != "autojoin"})
+    except Exception:
+        logger.exception("TTS settings could not be saved")
+        return
+    _tts_db_run(
+        "INSERT INTO tts_guild_settings(guild_id, data) VALUES(?,?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET data=excluded.data",
+        (int(guild_id), payload),
+    )
+
+
+def _tts_nick_set(guild_id, user_id, name):
+    """Only changes the name the VOICE says. Never touches the person's Discord name."""
+    if name:
+        _tts_nicks[(guild_id, user_id)] = name
+        _tts_db_run(
+            "INSERT INTO tts_nicks(guild_id, user_id, name) VALUES(?,?,?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET name=excluded.name",
+            (guild_id, user_id, name),
+        )
+    else:
+        _tts_nicks.pop((guild_id, user_id), None)
+        _tts_db_run("DELETE FROM tts_nicks WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+
+
+def _tts_speed_set(guild_id, user_id, speed):
+    if speed is None:
+        _tts_user_speed.pop((guild_id, user_id), None)
+        _tts_db_run("DELETE FROM tts_user_speed WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+    else:
+        _tts_user_speed[(guild_id, user_id)] = float(speed)
+        _tts_db_run(
+            "INSERT INTO tts_user_speed(guild_id, user_id, speed) VALUES(?,?,?) "
+            "ON CONFLICT(guild_id, user_id) DO UPDATE SET speed=excluded.speed",
+            (guild_id, user_id, float(speed)),
+        )
+
+
+def _tts_ban_set(guild_id, user_id, banned):
+    if banned:
+        _tts_banned.add((guild_id, user_id))
+        _tts_db_run("INSERT OR IGNORE INTO tts_banned(guild_id, user_id) VALUES(?,?)", (guild_id, user_id))
+    else:
+        _tts_banned.discard((guild_id, user_id))
+        _tts_db_run("DELETE FROM tts_banned WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+
+
+def _tts_pronounce_set(guild_id, word, say_as):
+    table = _tts_pronounce.setdefault(guild_id, {})
+    if say_as:
+        table[word] = say_as
+        _tts_db_run(
+            "INSERT INTO tts_pronounce(guild_id, word, say_as) VALUES(?,?,?) "
+            "ON CONFLICT(guild_id, word) DO UPDATE SET say_as=excluded.say_as",
+            (guild_id, word, say_as),
+        )
+    else:
+        table.pop(word, None)
+        _tts_db_run("DELETE FROM tts_pronounce WHERE guild_id=? AND word=?", (guild_id, word))
+
+
+def _tts_apply_pronounce(guild_id, text):
+    """Swap words for how this server wants them said (e.g. 'galacticrot' -> 'galactic rot')."""
+    table = _tts_pronounce.get(guild_id)
+    if not table or not text:
+        return text
+    pat = re.compile(
+        r"(?<![\w'])(" + "|".join(sorted(map(re.escape, table), key=len, reverse=True)) + r")(?![\w'])",
+        re.I,
+    )
+    return pat.sub(lambda m: table.get(m.group(1).lower(), m.group(0)), text)
+
+
+# ---- translation (server-wide /set target_lang) ----
+_tts_translate_cache = {}
+
+
+def _tts_target_langs():
+    """code -> label for every language the voice can actually speak."""
+    out = {}
+    for key, (_ev, lang, _tld, label) in TTS_VOICES.items():
+        if key in TTS_EDGE_ONLY:
+            continue
+        out.setdefault(lang, label.split("— ", 1)[-1])
+    return out
+
+
+def _tts_voice_for_lang(code):
+    for key, (ev, lang, tld, _label) in TTS_VOICES.items():
+        if key not in TTS_EDGE_ONLY and lang.lower() == str(code).lower():
+            return ev, lang, tld
+    return None
+
+
+def _tts_translate_sync(text, target):
+    from deep_translator import GoogleTranslator
+    return GoogleTranslator(source="auto", target=target).translate(text)
+
+
+async def _tts_translate(text, target):
+    key = (target, text)
+    if key in _tts_translate_cache:
+        return _tts_translate_cache[key]
+    try:
+        out = await asyncio.wait_for(asyncio.to_thread(_tts_translate_sync, text, target), timeout=6)
+    except Exception as e:
+        logger.warning("TTS translate failed (%s): %s: %s", target, type(e).__name__, e)
+        return text   # never stay silent: read the original instead
+    out = (out or "").strip() or text
+    if len(_tts_translate_cache) > 200:
+        _tts_translate_cache.pop(next(iter(_tts_translate_cache)))
+    _tts_translate_cache[key] = out
+    return out
+
+
 _tts_last_speaker = {}  # guild_id -> (user_id, time of their last read message)
 _TTS_NAME_GAP = 120  # seconds of quiet after which a name is announced again
 
@@ -16062,9 +16248,14 @@ async def _tts_announce(channel, text):
         pass
 
 
-def _tts_pack(text, guild_id, user_id):
-    """Queue item: the text plus that person's own voice key (or None for the default)."""
-    return {"text": text, "key": _tts_user_lang.get((guild_id, user_id))}
+def _tts_pack(text, guild_id, user_id, body=None):
+    """Queue item: the text, that person's own voice key (or None) and their personal speed."""
+    return {
+        "text": text,
+        "key": _tts_user_lang.get((guild_id, user_id)),
+        "speed": _tts_user_speed.get((guild_id, user_id)),
+        "body": body if body is not None else text,   # the message without "name said" (used by /replay)
+    }
 
 
 def _tts_apply_user_voice(settings, key):
@@ -16300,7 +16491,10 @@ def tts_missing_requirements():
 
 def tts_get_settings(guild_id):
     if guild_id not in _tts_settings:
-        _tts_settings[guild_id] = dict(TTS_DEFAULTS)
+        merged = dict(TTS_DEFAULTS)
+        merged.update(_tts_saved_settings.get(guild_id, {}))
+        merged["autojoin"] = False   # always OFF after a restart; turn on with /set autojoin
+        _tts_settings[guild_id] = merged
     return _tts_settings[guild_id]
 
 
@@ -16760,12 +16954,23 @@ async def _tts_prepare(guild, item):
     """Turn a queue item into ready-to-play PCM (runs while the previous clip is still playing)."""
     if isinstance(item, dict):
         text, user_key = item.get("text") or "", item.get("key")
+        speed = item.get("speed") or 1.0
     else:
-        text, user_key = str(item), None
+        text, user_key, speed = str(item), None, 1.0
     if not text:
         return None
-    settings = _tts_apply_user_voice(tts_get_settings(guild.id), user_key)
+    base_settings = tts_get_settings(guild.id)
+    settings = _tts_apply_user_voice(base_settings, user_key)
+    target = base_settings.get("target_lang")
+    if target:
+        text = await _tts_translate(text, target)
+        v = _tts_voice_for_lang(target)
+        if v and str(settings.get("language", "")).lower() != str(target).lower():
+            settings = dict(settings)   # speak the translation with a voice that matches its language
+            settings["voice"], settings["language"], settings["tld"] = v
+            settings["engine"] = "google"
     pieces, engine, tempo = await _tts_synthesize(text, settings)
+    tempo = max(0.5, min(2.0, tempo * float(speed)))
     decoded = await asyncio.gather(*(_tts_decode_pcm(data, tempo) for data, _pause in pieces))
     parts = []
     for (_data, pause_ms), chunk in zip(pieces, decoded):
@@ -16784,7 +16989,7 @@ async def _tts_prepare(guild, item):
         raise RuntimeError(f"synthesized audio is silent (peak {peak}); TTS engine returned no sound")
     if TTS_NORMALIZE:
         pcm = await asyncio.to_thread(_tts_normalize_pcm, pcm)
-    return {"pcm": _tts_pad_pcm(pcm), "engine": engine, "peak": peak, "text": text}
+    return {"pcm": _tts_pad_pcm(pcm), "engine": engine, "peak": peak, "text": text, "item": item}
 
 
 async def _tts_player(guild, queue, skip_event):
@@ -16824,6 +17029,9 @@ async def _tts_player(guild, queue, skip_event):
 
                 pcm = ready["pcm"]
                 seconds = len(pcm) / (_TTS_FRAME * 50)
+                _tts_now[guild.id] = ready["text"]
+                if isinstance(ready.get("item"), dict):
+                    _tts_last_item[guild.id] = ready["item"]
                 voice.play(discord.PCMAudio(io.BytesIO(pcm)), after=finished)
                 logger.info("TTS [%s] guild=%s %.1fs peak=%s text=%s",
                             ready["engine"], guild.id, seconds, ready["peak"], ready["text"][:80])
@@ -16855,6 +17063,8 @@ async def _tts_player(guild, queue, skip_event):
                         voice.stop()
                 except Exception:
                     pass
+            finally:
+                _tts_now.pop(guild.id, None)
     finally:
         if pending is not None:
             pending.cancel()
@@ -16913,6 +17123,8 @@ def _tts_ensure_session(guild, channel_id):
 
 
 async def tts_join(member):
+    if (member.guild.id, member.id) in _tts_banned:
+        return False, "You're blocked from using TTS in this server."
     channel = member.voice.channel if member.voice else None
     if channel is None:
         return False, "Join a voice channel first, then try again."
@@ -17068,6 +17280,8 @@ async def tts_say(member, text: str):
     if not session or voice is None or not voice.is_connected():
         return False, "I'm not in a voice channel. Use `/join` first."
     settings = tts_get_settings(guild.id)
+    if (guild.id, member.id) in _tts_banned:
+        return False, "You're blocked from using TTS in this server."
     if not _tts_can_use(member, settings) and not is_staff_member(member):
         return False, "You don't have the required role to use TTS."
     cleaned = tts_clean_text(text, settings)
@@ -17078,8 +17292,9 @@ async def tts_say(member, text: str):
     name = tts_spoken_name(guild.id, member) if (
         settings.get("say_names") and _tts_needs_name(guild.id, member.id)
     ) else None
+    cleaned = _tts_apply_pronounce(guild.id, cleaned)
     spoken = f"{name} said {cleaned}" if name else cleaned
-    session["queue"].put_nowait(_tts_pack(spoken, guild.id, member.id))
+    session["queue"].put_nowait(_tts_pack(spoken, guild.id, member.id, body=cleaned))
     return True, f"📢 Queued: *{cleaned[:80]}{'…' if len(cleaned) > 80 else ''}*"
 
 
@@ -17180,6 +17395,7 @@ def _tts_status_embed(guild):
         f"**Ignore bots:** {'on' if settings.get('bot_ignore') else 'off'}",
         f"**Skip emoji:** {'on' if settings.get('skip_emoji') else 'off'}",
         f"**Require voice:** {'on' if settings.get('require_voice') else 'off'}",
+        f"**Translate to:** {settings['target_lang']}" if settings.get("target_lang") else "**Translate to:** off",
         f"**Extra text channel:** {text_ch.mention if text_ch else 'none'}",
         f"**ffmpeg:** `{tts_ffmpeg_path() or 'MISSING — add imageio-ffmpeg'}`",
     ]
@@ -17207,6 +17423,84 @@ def _tts_status_embed(guild):
     return embed
 
 
+def _rs_opt(value, wrap=None):
+    """Print a value the way the other bot's debug panel does: Some(x) / None."""
+    if value is None:
+        return "None"
+    return f"Some({wrap(value) if wrap else value})"
+
+
+def _tts_debug_embed(guild, user):
+    st = tts_get_settings(guild.id)
+    session = _tts_sessions.get(guild.id)
+    voice = guild.voice_client
+    connected = bool(voice and voice.is_connected() and voice.channel)
+    vc = (f"Some(VoiceDebug {{ is_open: true, channel_id: ChannelId({voice.channel.id}) }})"
+          if connected else "None")
+    key = _tts_user_lang.get((guild.id, user.id))
+    if key in TTS_VOICES:
+        _ev, u_lang, u_tld, _label = TTS_VOICES[key]
+    else:
+        u_lang, u_tld = st.get("language", "en"), st.get("tld", "com")
+    guild_mode = "edge-tts" if st.get("engine") == "edge" else "gTTS"
+    user_mode = "edge-tts" if key in TTS_EDGE_ONLY else guild_mode
+    speed = _tts_user_speed.get((guild.id, user.id))
+    flags = " | ".join(name for name, on in (
+        ("XSAID", st.get("say_names")), ("BOT_IGNORE", st.get("bot_ignore")),
+        ("REQUIRE_VOICE", st.get("require_voice")), ("SKIP_EMOJI", st.get("skip_emoji")),
+        ("AUTOJOIN", st.get("autojoin")),
+    ) if on) or "(none)"
+    nick = _tts_nicks.get((guild.id, user.id))
+    try:
+        msg_len = int(st.get("msg_length") or TTS_MAX_CHARS)
+    except Exception:
+        msg_len = TTS_MAX_CHARS
+    diag = tts_diagnostics()
+    peak = _tts_last_peak.get(guild.id)
+    err = _tts_last_error.get(guild.id)
+    lines = [
+        f"Shard ID: `{guild.shard_id if guild.shard_id is not None else 0}`",
+        f"Voice Connection: `{vc}`",
+        f"Voice Engine: `{_tts_engine_info.get('engine') or 'not used yet'}`",
+        "",
+        "Server Data: `GuildRow { "
+        f"channel: {_rs_opt(st.get('text_channel_id'), lambda v: f'ChannelId({v})')}, "
+        f"required_role: {_rs_opt(st.get('required_role_id'), lambda v: f'RoleId({v})')}, "
+        f"msg_length: {msg_len}, "
+        f"repeated_chars: {_rs_opt(st.get('max_repeated') or None)}, "
+        f"prefix: \"{PREFIX}\", "
+        f"target_lang: {_rs_opt(st.get('target_lang'), lambda v: chr(34) + v + chr(34))}, "
+        f"required_prefix: {_rs_opt(st.get('required_prefix'), lambda v: chr(34) + v + chr(34))}, "
+        f"voice_mode: {guild_mode}, flags: {flags} }}`",
+        f"User Data: `UserRow {{ bot_banned: {'true' if (guild.id, user.id) in _tts_banned else 'false'}, "
+        f"voice_mode: {user_mode}, speaking_rate: {_rs_opt(speed)} }}`",
+        f"Nickname Data: `NicknameRow {{ name: {_rs_opt(nick, lambda v: chr(34) + v + chr(34))} }}`",
+        f"User Voice Data: `UserVoiceRow {{ user_id: Some(UserId({user.id})), mode: {user_mode}, "
+        f"voice: Some(\"{u_lang}\"), tld: \"{u_tld}\", speaking_rate: {_rs_opt(speed)} }}`",
+        f"Guild Voice Data: `GuildVoiceRow {{ guild_id: Some(GuildId({guild.id})), mode: {guild_mode}, "
+        f"voice: \"{st.get('language', 'en')}\" }}`",
+        "",
+        f"Queue: `{session['queue'].qsize() if session else 0}/{TTS_QUEUE_LIMIT}` • "
+        f"Speaking: `{'yes' if voice and voice.is_playing() else 'no'}`",
+        f"discord.py: `{diag['discord.py']}` • DAVE: `{'ok' if diag['dave_ok'] else 'MISSING/too old'}` • "
+        f"Opus: `{'ok' if diag['opus'] else 'NOT LOADED'}` • ffmpeg: `{'ok' if diag['ffmpeg'] else 'MISSING'}`",
+        f"Blocked from TTS: `{sum(1 for g, _u in _tts_banned if g == guild.id)}` • "
+        f"Custom pronunciations: `{len(_tts_pronounce.get(guild.id, {}))}`",
+    ]
+    if peak is not None:
+        lines.append(f"Last clip loudness: `{peak}/32767`")
+    if err:
+        lines.append(f"Last error: `{err[:200]}`")
+    embed = discord.Embed(
+        title="TTS Bot Debug Info",
+        description="\n".join(lines)[:4000],
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.set_footer(text="GALAXY  ·  TTS")
+    return embed
+
+
 def _tts_embed(worked, text):
     return discord.Embed(
         description=text,
@@ -17217,6 +17511,17 @@ def _tts_embed(worked, text):
 
 def _tts_staff_only(member):
     return is_staff_member(member) or member.guild_permissions.manage_guild
+
+
+def _tts_manager_only(member):
+    """Manager and above (Perm 5+). Owner, Discord administrators and special users also pass, like the other commands."""
+    guild = getattr(member, "guild", None)
+    return bool(
+        member.id in SPECIAL_USERS
+        or (guild is not None and member.id == guild.owner_id)
+        or member.guild_permissions.administrator
+        or has_staff_rank(member, 5)
+    )
 
 
 set_group = discord.app_commands.Group(
@@ -17242,6 +17547,8 @@ async def _tts_slash_safe(interaction: discord.Interaction, coro):
         pass
     try:
         ok, msg = await coro
+        if ok and interaction.guild_id:
+            _tts_settings_save(interaction.guild_id)   # keep settings through restarts
         embed = _tts_embed(ok, msg)
         if deferred or interaction.response.is_done():
             await interaction.followup.send(embed=embed)
@@ -17295,7 +17602,7 @@ async def tts_test_slash(interaction: discord.Interaction):
     await _tts_slash_safe(interaction, tts_test(interaction.user))
 
 
-@debug_group.command(name="info", description="Show current TTS settings and status")
+@debug_group.command(name="info", description="Show TTS debug info (shard, voice link, server/user data)")
 async def tts_status_slash(interaction: discord.Interaction):
     # Answer Discord IMMEDIATELY so it never shows "did not respond"
     try:
@@ -17306,7 +17613,7 @@ async def tts_status_slash(interaction: discord.Interaction):
         except Exception:
             return
     try:
-        embed = _tts_status_embed(interaction.guild)
+        embed = _tts_debug_embed(interaction.guild, interaction.user)
         await interaction.followup.send(embed=embed)
     except Exception as e:
         logger.exception("TTS status failed")
@@ -17455,7 +17762,7 @@ async def tts_skip_emoji_slash(interaction: discord.Interaction, enabled: discor
     await _tts_slash_safe(interaction, _run())
 
 
-@set_group.command(name="audience_ignore", description="Only read messages from people currently in the voice channel")
+@set_group.command(name="audience_ignore", description="Same as /set require_voice (only read people in the voice channel)")
 @discord.app_commands.describe(enabled="on = must be in VC, off = anyone in the text chat")
 @discord.app_commands.choices(enabled=[
     discord.app_commands.Choice(name="on", value="on"),
@@ -17492,12 +17799,12 @@ async def tts_nick_slash(interaction: discord.Interaction, name: str = None):
         key = (interaction.guild_id, interaction.user.id)
         cleaned = (name or "").strip()
         if not cleaned:
-            _tts_nicks.pop(key, None)
-            return True, "Your spoken name was reset to your display name."
+            _tts_nick_set(key[0], key[1], None)
+            return True, "Your spoken name was reset to your display name. (Your Discord name was not changed.)"
         if len(cleaned) > 32:
             return False, "Keep the spoken name under 32 characters."
-        _tts_nicks[key] = cleaned
-        return True, f"I'll call you **{cleaned}** when reading your messages."
+        _tts_nick_set(key[0], key[1], cleaned)
+        return True, f"I'll call you **{cleaned}** when reading your messages. Only the voice uses it; your Discord name stays the same."
     await _tts_slash_safe(interaction, _run())
 
 
@@ -17644,13 +17951,19 @@ async def tts_help_slash(interaction: discord.Interaction):
                 "`/voices` — List the available voices/accents\n\n"
                 "**Personal**\n"
                 "`/set voice` — Pick YOUR accent (only changes your messages)\n"
-                "`/set nick` — How your name is spoken\n\n"
+                "`/set nick` — How your name is spoken (your Discord name is never changed)\n"
+                "`/set speed` — How fast YOUR voice talks (0.5-2.0)\n"
+                "`/queue` — See what's being read and what's waiting\n"
+                "`/replay` — Read the last message again\n"
+                "`/set pronunciations` — See how special words are said\n\n"
                 "**Staff settings**\n"
                 "`/set server_voice` · `/set autojoin` · `/set xsaid` · `/set botignore`\n"
                 "`/set skip_emoji` · `/set audience_ignore` · `/set required_role`\n"
-                "`/set required_prefix` · `/set msg_length` · `/set repeated_chars` · `/set channel`\n\n"
+                "`/set required_prefix` · `/set msg_length` · `/set repeated_chars` · `/set channel`\n"
+                "`/set require_voice` · `/set target_lang` · `/set pronounce`\n"
+                "`/tts ban` · `/tts unban` · `/tts banned`\n\n"
                 "**Debug**\n"
-                "`/debug info` — Settings + voice/encryption status\n"
+                "`/debug info` — Debug panel (shard, voice link, server + your data)\n"
                 "`/debug test` — Play a test clip and show what's wrong if silent"
             ),
             color=GALAXY_ACCENT,
@@ -17673,8 +17986,225 @@ async def tts_help_slash(interaction: discord.Interaction):
             pass
 
 
+
+# ============================ extra TTS commands ============================
+@set_group.command(name="speed", description="Change how fast YOUR voice talks (0.5 slow - 2.0 fast, 1.0 = normal)")
+@discord.app_commands.describe(rate="0.5 to 2.0. Use 1.0 to go back to normal")
+async def tts_speed_slash(interaction: discord.Interaction, rate: discord.app_commands.Range[float, 0.5, 2.0]):
+    async def _run():
+        r = round(float(rate), 2)
+        if abs(r - 1.0) < 0.001:
+            _tts_speed_set(interaction.guild_id, interaction.user.id, None)
+            return True, "⏩ Your voice speed is back to normal (1.0x). This only affects you."
+        _tts_speed_set(interaction.guild_id, interaction.user.id, r)
+        return True, f"⏩ Your voice speed is now **{r}x**. This only affects your messages."
+    await _tts_slash_safe(interaction, _run())
+
+
+@set_group.command(name="require_voice", description="Staff: only read messages from people who are in the voice channel")
+@discord.app_commands.describe(enabled="on = must be in the voice channel, off = anyone in the text chat")
+@discord.app_commands.choices(enabled=[
+    discord.app_commands.Choice(name="on", value="on"),
+    discord.app_commands.Choice(name="off", value="off"),
+])
+async def tts_require_voice_named_slash(interaction: discord.Interaction, enabled: discord.app_commands.Choice[str]):
+    async def _run():
+        if not _tts_staff_only(interaction.user):
+            return False, "Only staff can change this setting."
+        on = enabled.value == "on"
+        tts_get_settings(interaction.guild_id)["require_voice"] = on
+        return True, ("Now I only read people who are **in the voice channel**." if on
+                      else "Now I read **anyone** typing in the chat.")
+    await _tts_slash_safe(interaction, _run())
+
+
+@set_group.command(name="target_lang", description="Staff: translate every message into a language before reading (off = no translation)")
+@discord.app_commands.describe(language="Language code like es, fr, ja, de - or 'off'")
+async def tts_target_lang_slash(interaction: discord.Interaction, language: str):
+    async def _run():
+        import importlib.util
+        if not _tts_staff_only(interaction.user):
+            return False, "Only staff can change this setting."
+        st = tts_get_settings(interaction.guild_id)
+        raw = (language or "").strip()
+        if raw.lower() in ("", "off", "none", "reset", "disable", "disabled"):
+            st["target_lang"] = None
+            return True, "🌐 Translation is **off**. Messages are read as written."
+        langs = _tts_target_langs()
+        match = next((c for c in langs if c.lower() == raw.lower().replace("_", "-")), None)
+        if match is None:
+            sample = ", ".join(sorted(langs)[:20])
+            return False, f"I can't speak `{raw}`. Try one of: {sample}"
+        if importlib.util.find_spec("deep_translator") is None:
+            return False, ("Translation needs the `deep-translator` package. Add `deep-translator` to the host "
+                           "packages, restart the bot, then run this again.")
+        st["target_lang"] = match
+        return True, f"🌐 Every message will now be translated to **{langs[match]}** (`{match}`) before it's read."
+    await _tts_slash_safe(interaction, _run())
+
+
+@tts_target_lang_slash.autocomplete("language")
+async def tts_target_lang_autocomplete(interaction: discord.Interaction, current: str):
+    current = (current or "").lower()
+    out = [discord.app_commands.Choice(name="Off (no translation)", value="off")]
+    for code, label in sorted(_tts_target_langs().items(), key=lambda kv: kv[1]):
+        if not current or current in code.lower() or current in label.lower():
+            out.append(discord.app_commands.Choice(name=f"{label} ({code})", value=code))
+        if len(out) >= 25:
+            break
+    return out
+
+
+@set_group.command(name="pronounce", description="Staff: teach me how to say a word (leave 'say_as' empty to remove it)")
+@discord.app_commands.describe(word="The word as people type it", say_as="How it should be spoken (empty = remove)")
+async def tts_pronounce_slash(interaction: discord.Interaction, word: str, say_as: str = None):
+    async def _run():
+        if not _tts_staff_only(interaction.user):
+            return False, "Only staff can change pronunciations."
+        w = (word or "").strip().lower()
+        if not re.fullmatch(r"[\w'\-\.]{1,30}", w):
+            return False, "Give me a single word (letters/numbers, up to 30 characters)."
+        table = _tts_pronounce.get(interaction.guild_id, {})
+        spoken = re.sub(r"\s+", " ", (say_as or "")).strip()
+        if not spoken:
+            if w not in table:
+                return False, f"`{w}` doesn't have a custom pronunciation."
+            _tts_pronounce_set(interaction.guild_id, w, None)
+            return True, f"🗑️ Removed the pronunciation for `{w}`."
+        if len(spoken) > 60:
+            return False, "Keep the pronunciation under 60 characters."
+        if w not in table and len(table) >= 50:
+            return False, "This server already has 50 pronunciations. Remove one first."
+        _tts_pronounce_set(interaction.guild_id, w, spoken)
+        return True, f"🔤 I'll say **{w}** as **{spoken}**."
+    await _tts_slash_safe(interaction, _run())
+
+
+@set_group.command(name="pronunciations", description="Show the custom pronunciations for this server")
+async def tts_pronunciations_slash(interaction: discord.Interaction):
+    async def _run():
+        table = _tts_pronounce.get(interaction.guild_id, {})
+        if not table:
+            return True, "No custom pronunciations yet. Staff can add one with `/set pronounce`."
+        rows = [f"`{w}` → {discord.utils.escape_markdown(a)}" for w, a in sorted(table.items())]
+        return True, "🔤 **Custom pronunciations**\n" + "\n".join(rows)[:3800]
+    await _tts_slash_safe(interaction, _run())
+
+
+@bot.tree.command(name="queue", description="Show what's being read now and what's waiting")
+@discord.app_commands.guild_only()
+async def tts_queue_slash(interaction: discord.Interaction):
+    async def _run():
+        guild = interaction.guild
+        session = _tts_sessions.get(guild.id)
+        if not session:
+            return False, "I'm not reading chat right now. Use `/join` first."
+
+        def tidy(t):
+            return discord.utils.escape_markdown(discord.utils.escape_mentions(str(t)))[:80]
+
+        lines = []
+        now = _tts_now.get(guild.id)
+        if now:
+            lines.append(f"🔊 **Now:** {tidy(now)}")
+        items = list(session["queue"]._queue)
+        for i, it in enumerate(items[:10], 1):
+            lines.append(f"`{i}.` {tidy(it.get('text') if isinstance(it, dict) else it)}")
+        if len(items) > 10:
+            lines.append(f"…and **{len(items) - 10}** more")
+        if not lines:
+            return True, "Nothing is being read and the queue is empty."
+        lines.append(f"\n{len(items)}/{TTS_QUEUE_LIMIT} waiting")
+        return True, "\n".join(lines)
+    await _tts_slash_safe(interaction, _run())
+
+
+@bot.tree.command(name="replay", description="Read the last message again")
+@discord.app_commands.guild_only()
+async def tts_replay_slash(interaction: discord.Interaction):
+    async def _run():
+        member = interaction.user
+        guild = interaction.guild
+        session = _tts_sessions.get(guild.id)
+        voice = guild.voice_client
+        if not session or voice is None or not voice.is_connected():
+            return False, "I'm not in a voice channel. Use `/join` first."
+        if (guild.id, member.id) in _tts_banned:
+            return False, "You're blocked from using TTS in this server."
+        if not (member.voice and member.voice.channel == voice.channel) and not is_staff_member(member):
+            return False, "Join the voice channel (or be staff) to replay."
+        last = _tts_last_item.get(guild.id)
+        if not last:
+            return False, "There's nothing to replay yet."
+        if session["queue"].full():
+            return False, "The queue is full. Wait a bit or `/clear`."
+        again = dict(last)
+        again["text"] = last.get("body") or last.get("text") or ""
+        if not again["text"]:
+            return False, "There's nothing to replay yet."
+        session["queue"].put_nowait(again)
+        return True, "🔁 Replaying the last message."
+    await _tts_slash_safe(interaction, _run())
+
+
+tts_group = discord.app_commands.Group(
+    name="tts",
+    description="Managers and above: block people from TTS",
+    guild_only=True,
+)
+
+
+@tts_group.command(name="ban", description="Managers+: stop a person's messages from being read and block them from /join and /say")
+@discord.app_commands.describe(user="The person to block")
+async def tts_ban_slash(interaction: discord.Interaction, user: discord.Member):
+    async def _run():
+        if not _tts_manager_only(interaction.user):
+            return False, "Only managers and above can block people from TTS."
+        if user.bot:
+            return False, "Bots can't be blocked here. Use `/set botignore` instead."
+        if user.id == interaction.user.id:
+            return False, "You can't block yourself."
+        if (effective_staff_rank(user) >= effective_staff_rank(interaction.user)
+                and not interaction.user.guild_permissions.administrator
+                and interaction.user.id != interaction.guild.owner_id
+                and interaction.user.id not in SPECIAL_USERS):
+            return False, "You can't block someone who has the same staff rank as you or higher."
+        if (interaction.guild_id, user.id) in _tts_banned:
+            return False, f"{user.mention} is already blocked."
+        _tts_ban_set(interaction.guild_id, user.id, True)
+        return True, f"🚫 {user.mention} is blocked from TTS. Their messages won't be read."
+    await _tts_slash_safe(interaction, _run())
+
+
+@tts_group.command(name="unban", description="Managers+: let a blocked person use TTS again")
+@discord.app_commands.describe(user="The person to unblock")
+async def tts_unban_slash(interaction: discord.Interaction, user: discord.User):
+    async def _run():
+        if not _tts_manager_only(interaction.user):
+            return False, "Only managers and above can unblock people."
+        if (interaction.guild_id, user.id) not in _tts_banned:
+            return False, f"{user.mention} isn't blocked."
+        _tts_ban_set(interaction.guild_id, user.id, False)
+        return True, f"✅ {user.mention} can use TTS again."
+    await _tts_slash_safe(interaction, _run())
+
+
+@tts_group.command(name="banned", description="Managers+: list the people blocked from TTS")
+async def tts_banned_slash(interaction: discord.Interaction):
+    async def _run():
+        if not _tts_manager_only(interaction.user):
+            return False, "Only managers and above can see this list."
+        ids = sorted(u for g, u in _tts_banned if g == interaction.guild_id)
+        if not ids:
+            return True, "Nobody is blocked from TTS."
+        return True, "🚫 **Blocked from TTS**\n" + "\n".join(f"<@{u}> (`{u}`)" for u in ids[:40])
+    await _tts_slash_safe(interaction, _run())
+
+
+
 bot.tree.add_command(set_group)
 bot.tree.add_command(debug_group)
+bot.tree.add_command(tts_group)
 
 
 @bot.command(name="tts")
@@ -17698,6 +18228,8 @@ def _tts_queue_message(message):
     if message.author.id in COMMAND_BANNED_USER_IDS:
         return
     if bot.user and message.author.id == bot.user.id:
+        return
+    if (message.guild.id, message.author.id) in _tts_banned:
         return
 
     session = _tts_sessions.get(message.guild.id)
@@ -17739,13 +18271,14 @@ def _tts_queue_message(message):
     text = tts_clean_text(content, settings)
     if not text or session["queue"].full():
         return
+    text = _tts_apply_pronounce(message.guild.id, text)
     if settings.get("say_names") and _tts_needs_name(message.guild.id, message.author.id):
         name = tts_clean_text(tts_spoken_name(message.guild.id, message.author), settings) or "Someone"
         spoken = f"{name} said {text}"
     else:
         spoken = text
     try:
-        session["queue"].put_nowait(_tts_pack(spoken, message.guild.id, message.author.id))
+        session["queue"].put_nowait(_tts_pack(spoken, message.guild.id, message.author.id, body=text))
         logger.info("TTS queued guild=%s: %s", message.guild.id, spoken[:80])
     except asyncio.QueueFull:
         pass
