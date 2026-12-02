@@ -6341,7 +6341,7 @@ async def remove_staff_strike(ctx, identifier: str = None, *, reason="No reason 
         await ctx.send("The strike was removed, but I couldn’t deliver its audit entry. Check the bot’s access to the configured strike-log channel.")
 
 
-def bot_can_timeout_member(guild, member):
+def bot_can_timeout_member(guild, member, allow_admin=False):
     """Preflight Discord's bot-side permission and role-hierarchy requirements."""
     me = guild.me
     if me is None:
@@ -6354,7 +6354,113 @@ def bot_can_timeout_member(guild, member):
         return False, "I can't timeout myself."
     if member.top_role >= me.top_role:
         return False, "My highest role must be **above the target's highest role** to timeout them. Move my bot role higher in Server Settings → Roles."
+    if member.guild_permissions.administrator and not allow_admin:
+        admin_roles = [r.name for r in member.roles if r.permissions.administrator and not r.is_default()]
+        via = f" (from **{', '.join(admin_roles[:3])}**)" if admin_roles else ""
+        return False, (
+            f"That member has the **Administrator** permission{via}. Discord never allows a timeout on anyone with "
+            "Administrator, no matter how high my role is or whether I'm an admin. Turn Administrator off on that role "
+            "in Server Settings → Roles (give it specific permissions instead) and the timeout will work."
+        )
     return True, None
+
+
+# ---------------------------------------------------------------------------
+# Timeouts on members whose roles have Administrator.
+# Discord refuses a timeout on anyone with the Administrator permission, so for those members the
+# bot temporarily takes off the admin-granting roles, applies the timeout, then gives the roles
+# back when the timeout ends (or on +unmute). The roles are saved in the database first, so a bot
+# restart cannot lose them.
+# ---------------------------------------------------------------------------
+db.execute("""CREATE TABLE IF NOT EXISTS timeout_role_strip (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    role_ids TEXT NOT NULL,
+    restore_at REAL NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+)""")
+db.commit()
+
+
+def admin_roles_to_strip(guild, member):
+    """(roles, error). Roles granting Administrator that the bot is allowed to take off."""
+    me = guild.me
+    roles = [r for r in member.roles if r.permissions.administrator and not r.is_default()]
+    if member.guild_permissions.administrator and not roles:
+        return None, "Administrator comes from the @everyone role, which I can't take off."
+    for r in roles:
+        if r.managed:
+            return None, f"**{r.name}** is a bot/integration role, so I can't remove it."
+        if me is None or r.position >= me.top_role.position:
+            return None, f"**{r.name}** is at or above my highest role, so I can't remove it. Move my bot role higher."
+    return roles, None
+
+
+async def restore_stripped_roles(guild, user_id, reason="Timeout ended - roles restored"):
+    """Give back the roles taken off for a timeout. True when done (or nothing left to do)."""
+    row = db.execute("SELECT role_ids FROM timeout_role_strip WHERE guild_id=? AND user_id=?",
+                     (guild.id, user_id)).fetchone()
+    if not row:
+        return True
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.NotFound:
+            db.execute("DELETE FROM timeout_role_strip WHERE guild_id=? AND user_id=?", (guild.id, user_id))
+            db.commit()
+            return True
+        except (discord.Forbidden, discord.HTTPException):
+            return False
+    try:
+        ids = json.loads(row[0])
+    except Exception:
+        ids = []
+    roles = [guild.get_role(int(i)) for i in ids]
+    roles = [r for r in roles if r is not None and r not in member.roles]
+    try:
+        if roles:
+            await member.add_roles(*roles, reason=reason)
+    except (discord.Forbidden, discord.HTTPException):
+        logger.exception("Could not restore stripped roles for %s in guild %s", user_id, guild.id)
+        asyncio.create_task(send_mod_log(
+            guild, f"⚠️ **Could not give roles back**\nMember: <@{user_id}> (`{user_id}`)\n"
+                   f"Roles: {', '.join(r.name for r in roles)}\nCheck my permissions and role position. I'll keep retrying."))
+        return False
+    db.execute("DELETE FROM timeout_role_strip WHERE guild_id=? AND user_id=?", (guild.id, user_id))
+    db.commit()
+    asyncio.create_task(send_mod_log(
+        guild, f"♻️ **Roles restored after timeout**\nMember: <@{user_id}> (`{user_id}`)\n"
+               f"Roles: {', '.join(r.name for r in roles) or 'none left to restore'}"))
+    return True
+
+
+_strip_loop_started = False
+
+
+async def _strip_restore_loop():
+    while True:
+        try:
+            now = time.time()
+            for guild_id, user_id in db.execute(
+                "SELECT guild_id, user_id FROM timeout_role_strip WHERE restore_at <= ?", (now,)
+            ).fetchall():
+                guild = bot.get_guild(int(guild_id))
+                if guild is not None:
+                    await restore_stripped_roles(guild, int(user_id))
+        except Exception:
+            logger.exception("strip restore loop error")
+        await asyncio.sleep(20)
+
+
+async def _strip_restore_on_ready():
+    global _strip_loop_started
+    if not _strip_loop_started:
+        _strip_loop_started = True
+        asyncio.create_task(_strip_restore_loop())
+
+
+bot.add_listener(_strip_restore_on_ready, "on_ready")
 
 
 @bot.command(name="tempmute", aliases=["timeout"])
@@ -6372,19 +6478,39 @@ async def tempmute(ctx, member: FlexibleMember, duration: str, *, reason="No rea
         return await ctx.send("Timeout length must be between **1 minute and 28 days**.")
     if not can_moderate_target(ctx, member):
         return await ctx.send("You can't timeout that member because of staff-rank protection.")
-    bot_ok, bot_error = bot_can_timeout_member(ctx.guild, member)
+    bot_ok, bot_error = bot_can_timeout_member(ctx.guild, member, allow_admin=True)
     if not bot_ok:
         return await ctx.send(f"❌ Timeout not applied: {bot_error}")
     duration_label = format_duration_label(total_seconds)
+    stripped = []
+    if member.guild_permissions.administrator:
+        stripped, strip_error = admin_roles_to_strip(ctx.guild, member)
+        if strip_error:
+            return await ctx.send(f"❌ Timeout not applied: {strip_error}")
+        # save first so the roles can never be lost, then take them off
+        db.execute("INSERT OR REPLACE INTO timeout_role_strip(guild_id,user_id,role_ids,restore_at) VALUES(?,?,?,?)",
+                   (ctx.guild.id, member.id, json.dumps([r.id for r in stripped]), time.time() + total_seconds + 5))
+        db.commit()
+        try:
+            await member.remove_roles(*stripped, reason=f"Timeout by {ctx.author} (Administrator roles paused)")
+        except (discord.Forbidden, discord.HTTPException):
+            db.execute("DELETE FROM timeout_role_strip WHERE guild_id=? AND user_id=?", (ctx.guild.id, member.id))
+            db.commit()
+            return await ctx.send("❌ I couldn't take the Administrator role off them, so the timeout wasn't applied.")
     try:
         await member.timeout(timedelta(seconds=total_seconds), reason=f"{ctx.author}: {reason}")
     except discord.Forbidden:
-        return await ctx.send("❌ Discord denied the timeout. Check that I have **Timeout Members** permission and my highest role is above the target's.")
+        if stripped:
+            await restore_stripped_roles(ctx.guild, member.id, reason="Timeout failed - roles restored")
+        return await ctx.send("❌ Discord denied the timeout. My role is above theirs, so the usual cause is that they (or one of their roles) have the **Administrator** permission, which Discord never lets anyone time out. Check Server Settings → Roles. Otherwise confirm I have **Timeout Members**.")
     except discord.HTTPException as exc:
         logger.exception("Discord HTTP error applying timeout")
+        if stripped:
+            await restore_stripped_roles(ctx.guild, member.id, reason="Timeout failed - roles restored")
         return await ctx.send(f"❌ Discord couldn't apply the timeout (HTTP error {exc.status}). Please try again.")
     sanction_id = record_sanction(ctx.guild.id, member.id, ctx.author.id, "Timeout", reason,
-                                  details=f"Duration: {duration_label}")
+                                  details=f"Duration: {duration_label}"
+                                  + (f" | Admin roles paused: {', '.join(r.name for r in stripped)}" if stripped else ""))
     dm_msg = await dm_mod_action(member, action="Timeout (mute)", moderator=ctx.author, reason=reason,
                                  guild=ctx.guild, case_id=sanction_id, duration=duration_label)
     panel = build_mod_action_embed(
@@ -6393,7 +6519,8 @@ async def tempmute(ctx, member: FlexibleMember, duration: str, *, reason="No rea
         reason=reason,
         moderator=f"{ctx.author.mention}\n`{ctx.author.id}`",
         case_id=sanction_id,
-        extra_fields=[("Duration", f"**{duration_label}**", True), dm_status_field(dm_msg)],
+        extra_fields=[("Duration", f"**{duration_label}**", True), dm_status_field(dm_msg)]
+        + ([("Roles paused", ", ".join(r.name for r in stripped) + " (returned when it ends)", False)] if stripped else []),
         color=WARN_COLOR,
         thumbnail_url=getattr(member.display_avatar, "url", None),
     )
@@ -6412,7 +6539,7 @@ async def unmute(ctx, member: FlexibleMember):
         return await ctx.send("I couldn't find that member in this server. Please mention them or use their server member ID.")
     if not can_moderate_target(ctx, member):
         return await ctx.send("You can't unmute that member because of staff-rank protection.")
-    bot_ok, bot_error = bot_can_timeout_member(ctx.guild, member)
+    bot_ok, bot_error = bot_can_timeout_member(ctx.guild, member, allow_admin=True)
     # Removing a timeout can be allowed even if the target is above the bot's role;
     # Discord's API may still enforce hierarchy, so attempt it and report failures.
     try:
@@ -6422,6 +6549,7 @@ async def unmute(ctx, member: FlexibleMember):
     except discord.HTTPException as exc:
         logger.exception("Discord HTTP error removing timeout")
         return await ctx.send(f"❌ Discord couldn't remove the timeout (HTTP error {exc.status}). Please try again.")
+    await restore_stripped_roles(ctx.guild, member.id, reason=f"Timeout removed by {ctx.author} - roles restored")
     dm_msg = await dm_mod_action(member, action="Timeout lifted", moderator=ctx.author,
                                  reason="Your timeout was removed — you can speak again.",
                                  guild=ctx.guild, color=SUCCESS_COLOR)
