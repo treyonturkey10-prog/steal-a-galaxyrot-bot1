@@ -1841,6 +1841,38 @@ def _draw_galaxy_riddle(guild_id: int = None):
 
 
 
+async def _fuzzy_member(guild, text):
+    """Find a member by a partial name: exact -> starts with -> contains, over nickname, display
+    name and username. Returns one Member, or None if nothing matches. Raises BadArgument when
+    several people match equally well (so a mod action never lands on the wrong person)."""
+    needle = re.sub(r"^[@]+", "", (text or "").strip()).casefold()
+    if not needle or guild is None:
+        return None
+
+    def names(m):
+        return [n.casefold() for n in (m.nick, m.display_name, m.global_name, m.name) if n]
+
+    pool = [m for m in guild.members if not m.bot or True]
+    if len(pool) < 2 or guild.member_count and len(pool) < guild.member_count * 0.5:
+        try:  # cache looks incomplete: ask Discord for prefix matches too
+            found = await guild.query_members(needle, limit=10, cache=True)
+            pool = list({m.id: m for m in list(pool) + list(found)}.values())
+        except Exception:
+            pass
+    for tier in (
+        lambda ns: needle in ns,                              # exact
+        lambda ns: any(n.startswith(needle) for n in ns),     # starts with
+        lambda ns: any(needle in n for n in ns),              # contains
+    ):
+        hits = [m for m in pool if tier(names(m))]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            shown = ", ".join(f"{m.display_name} (`{m.id}`)" for m in hits[:5])
+            raise commands.BadArgument(f"Multiple members match '{text}': {shown}. Use a mention or ID.")
+    return None
+
+
 async def resolve_member_arg(ctx, raw_value):
     """Resolve a discord.Member from a mention, raw user ID, or display/username string."""
     if isinstance(raw_value, discord.Member):
@@ -1860,6 +1892,10 @@ async def resolve_member_arg(ctx, raw_value):
                     return await ctx.guild.fetch_member(uid)
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                     pass
+        elif ctx.guild is not None:
+            guess = await _fuzzy_member(ctx.guild, str(raw_value))
+            if guess is not None:
+                return guess
         raise commands.BadArgument(f"Member '{raw_value}' not found.")
 
 
@@ -1884,6 +1920,10 @@ async def resolve_user_arg(ctx, raw_value):
                 return await bot.fetch_user(uid)
             except (discord.NotFound, discord.HTTPException):
                 pass
+        elif ctx.guild is not None:
+            guess = await _fuzzy_member(ctx.guild, str(raw_value))
+            if guess is not None:
+                return guess
         raise commands.BadArgument(f"User '{raw_value}' not found.")
 
 
@@ -7611,6 +7651,61 @@ async def find_role_by_name(ctx, role_name):
     return None
 
 
+def special_self_escalation(actor, target, role):
+    """True when a special user is trying to give THEMSELVES a role above their own highest role.
+    Special users still bypass the hierarchy for other people; this only closes the self-promotion hole.
+    The server owner is not affected."""
+    return (
+        actor.id in SPECIAL_USERS
+        and actor.id != actor.guild.owner_id
+        and target.id == actor.id
+        and role > actor.top_role
+    )
+
+
+SELF_ESCALATION_MSG = "You can't give yourself a role above your own highest role."
+
+
+async def _special_self_role_guard(before, after):
+    """Same rule for roles added by hand in Discord: if a special user gives THEMSELVES a role above
+    their previous highest role, take it back. (Needs the bot to have View Audit Log.)"""
+    try:
+        guild = after.guild
+        if guild is None or after.id not in SPECIAL_USERS or after.id == guild.owner_id:
+            return
+        before_ids = {r.id for r in before.roles}
+        added = [r for r in after.roles if r.id not in before_ids and not r.is_default()]
+        too_high = [r for r in added if r > before.top_role]
+        if not too_high:
+            return
+        me = guild.me
+        # only act when THEY made the change (bot-made changes and other admins' changes are left alone)
+        self_made = False
+        async for entry in guild.audit_logs(limit=6, action=discord.AuditLogAction.member_role_update):
+            if entry.target is not None and entry.target.id == after.id and entry.user is not None \
+                    and entry.user.id == after.id \
+                    and (discord.utils.utcnow() - entry.created_at).total_seconds() < 15:
+                self_made = True
+                break
+        if not self_made:
+            return
+        removable = [r for r in too_high if not r.managed and me is not None and r < me.top_role]
+        if removable:
+            await after.remove_roles(*removable, reason="Special users can't give themselves roles above their own")
+        asyncio.create_task(send_mod_log(
+            guild,
+            f"🚫 **Self-promotion blocked**\nUser: {after} (`{after.id}`)\n"
+            f"Roles taken back: {', '.join(r.name for r in removable) or 'none (I could not remove them)'}",
+        ))
+    except (discord.Forbidden, discord.HTTPException):
+        logger.warning("Self-role guard couldn't read the audit log or remove the role")
+    except Exception:
+        logger.exception("special self role guard failed")
+
+
+bot.add_listener(_special_self_role_guard, "on_member_update")
+
+
 async def update_member_role(ctx, member, role_name, adding):
     role = await find_role_by_name(ctx, role_name)
     if role is None:
@@ -7625,6 +7720,8 @@ async def update_member_role(ctx, member, role_name, adding):
         and role >= ctx.author.top_role
     ):
         return await ctx.send("I can’t manage that role because it is equal to or higher than your highest role.")
+    if adding and special_self_escalation(ctx.author, member, role):
+        return await ctx.send(SELF_ESCALATION_MSG)
     me = ctx.guild.me
     if me is None or role >= me.top_role:
         bot_role = me.top_role.mention if me and me.top_role else "my bot role"
@@ -7779,6 +7876,8 @@ async def temprole(ctx, member: FlexibleMember = None, duration: str = None, *, 
         and role >= ctx.author.top_role
     ):
         return await ctx.send("That role is equal to or higher than your highest role.")
+    if special_self_escalation(ctx.author, member, role):
+        return await ctx.send(SELF_ESCALATION_MSG)
     me = ctx.guild.me
     if me is None or role >= me.top_role:
         bot_role = me.top_role.mention if me and me.top_role else "my bot role"
@@ -9291,9 +9390,10 @@ async def on_command_error(ctx, error):
             title="GALAXY  /  CHECK YOUR COMMAND",
             description=(
                 f"› {ctx.author.mention} I couldn’t match one of those details.\n\n"
-                "Make sure the member is mentioned or their ID is correct, and check that any numbers are valid.\n\n"
-                f"**Try:** {usage}\n"
-                f"Need the full command list? Use `{PREFIX}help`."
+                + (f"{error}\n\n" if str(error).startswith("Multiple members") else
+                   "Make sure the member is mentioned or their ID is correct, and check that any numbers are valid.\n\n")
+                + f"**Try:** {usage}\n"
+                + f"Need the full command list? Use `{PREFIX}help`."
             ),
             color=GALAXY_COLOR,
         )
@@ -11384,6 +11484,42 @@ def _find_role_exact(guild, name):
     return hits[0] if len(hits) == 1 else None
 
 
+def _find_role_fuzzy(guild, name):
+    """Exact role name first, then (3+ letters) a unique 'starts with', then a unique 'contains'.
+    Ambiguous partials return None so the bot never guesses between two roles."""
+    exact = _find_role_exact(guild, name)
+    if exact is not None:
+        return exact
+    wanted = _norm_name(name)
+    if len(wanted) < 3:
+        return None
+    roles = [r for r in guild.roles if not r.is_default() and not r.managed]
+    for tier in (lambda n: n.startswith(wanted), lambda n: wanted in n):
+        hits = [r for r in roles if tier(_norm_name(r.name))]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            return None
+    return None
+
+
+async def _find_member_fuzzy(guild, text):
+    """Member by partial name (nickname / display name / username), same rules as the commands.
+    Needs 3+ letters unless it is an exact name. Ambiguous -> None."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        found = await _fuzzy_member(guild, text)
+    except commands.BadArgument:
+        return None
+    if found is None or found.bot:
+        return None
+    if len(_norm_name(text)) < 3 and _norm_name(text) not in {_norm_name(n) for n in (found.nick, found.display_name, found.global_name, found.name) if n}:
+        return None
+    return found
+
+
 async def _natural_give_parse(message, rest):
     """Return (member, role) or (None, None)."""
     guild = message.guild
@@ -11415,12 +11551,12 @@ async def _natural_give_parse(message, rest):
     # User ping, role typed by name
     if member is not None:
         if leftover:
-            role = _find_role_exact(guild, leftover) or await find_role_by_name(ctx_like, leftover)
+            role = _find_role_fuzzy(guild, leftover) or await find_role_by_name(ctx_like, leftover)
         return (member, role) if role else (None, None)
     # Role ping, person typed by name (or reply)
     if role is not None:
         if leftover:
-            member = _find_member_by_name(guild, leftover)
+            member = await _find_member_fuzzy(guild, leftover)
         if member is None and message.reference and message.reference.message_id:
             member = await _replied_member(message)
         return (member, role) if member else (None, None)
@@ -11436,13 +11572,13 @@ async def _natural_give_parse(message, rest):
     for i in range(1, len(words)):               # "<person> <role>"
         pairs.append((" ".join(words[:i]), " ".join(words[i:])))
     for person_text, role_text in pairs:
-        r = _find_role_exact(guild, _clean_give_text(role_text))
-        m = _find_member_by_name(guild, person_text) if r else None
+        r = _find_role_fuzzy(guild, _clean_give_text(role_text))
+        m = await _find_member_fuzzy(guild, person_text) if r else None
         if m and r:
             return m, r
     # Reply: "give Event Host" (whole text is the role)
     if message.reference and message.reference.message_id:
-        r = _find_role_exact(guild, leftover)
+        r = _find_role_fuzzy(guild, leftover)
         if r:
             m = await _replied_member(message)
             if m:
@@ -11564,11 +11700,11 @@ async def _natural_take_parse(message, rest):
         return member, role
     if member is not None:
         if leftover:
-            role = _find_role_exact(guild, leftover) or await find_role_by_name(ctx_like, leftover)
+            role = _find_role_fuzzy(guild, leftover) or await find_role_by_name(ctx_like, leftover)
         return (member, role) if role else (None, None)
     if role is not None:
         if leftover:
-            member = _find_member_by_name(guild, leftover)
+            member = await _find_member_fuzzy(guild, leftover)
         if member is None and message.reference and message.reference.message_id:
             member = await _replied_member(message)
         return (member, role) if member else (None, None)
@@ -11583,12 +11719,12 @@ async def _natural_take_parse(message, rest):
     for i in range(1, len(words)):               # "<person> <role>"
         pairs.append((" ".join(words[:i]), " ".join(words[i:])))
     for person_text, role_text in pairs:
-        r = _find_role_exact(guild, _clean_take_text(role_text))
-        m = _find_member_by_name(guild, person_text) if r else None
+        r = _find_role_fuzzy(guild, _clean_take_text(role_text))
+        m = await _find_member_fuzzy(guild, person_text) if r else None
         if m and r:
             return m, r
     if message.reference and message.reference.message_id:
-        r = _find_role_exact(guild, leftover)
+        r = _find_role_fuzzy(guild, leftover)
         if r:
             m = await _replied_member(message)
             if m:
@@ -13784,7 +13920,7 @@ def _clean_name(value):
 
 @bot.command(name="ship")
 @commands.guild_only()
-async def ship_cmd(ctx, first: discord.Member, second: discord.Member = None):
+async def ship_cmd(ctx, first: FlexibleMember, second: FlexibleMember = None):
     """Check the compatibility of two people. +ship @a [@b]"""
     if second is None:
         first, second = ctx.author, first
@@ -13859,14 +13995,14 @@ async def _send_interaction_line(ctx, member, lines, color):
 
 @bot.command(name="hug")
 @commands.guild_only()
-async def hug_cmd(ctx, member: discord.Member):
+async def hug_cmd(ctx, member: FlexibleMember):
     """Give someone a hug. +hug @user"""
     await _send_interaction_line(ctx, member, HUG_LINES, GALAXY_ACCENT)
 
 
 @bot.command(name="pat", aliases=["headpat"])
 @commands.guild_only()
-async def pat_cmd(ctx, member: discord.Member):
+async def pat_cmd(ctx, member: FlexibleMember):
     """Give someone a headpat. +pat @user"""
     await _send_interaction_line(ctx, member, PAT_LINES, GALAXY_ACCENT)
 
