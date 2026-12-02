@@ -139,9 +139,9 @@ JOIN_GHOST_PING_CHANNELS = (
 )
 JOIN_GHOST_PING_CHANNEL_IDS = tuple(cid for cid, _ in JOIN_GHOST_PING_CHANNELS)
 # Seconds the join ping stays up before it is deleted (so it isn't an instant ghost ping).
-JOIN_GHOST_PING_DELETE_DELAY = 2.0
+JOIN_GHOST_PING_DELETE_DELAY = 3.0
 GALAXY_QUESTION_REWARD_MIN = 50
-GALAXY_QUESTION_REWARD_MAX = 250
+GALAXY_QUESTION_REWARD_MAX = 500
 GALAXY_LEADERBOARD_CHANNEL_ID = 1549950104516165682
 GALAXY_LEADERBOARD_INTERVAL_SECONDS = 3 * 60 * 60  # Every 3 hours.
 
@@ -227,6 +227,12 @@ DISCORD_GG_INVITE_PATTERN = re.compile(
 PARTNERSHIP_INVITE_CHANNEL_IDS = {
     1552650783390965910,  # #partnerships
 }
+# The bot's status: "Playing <this text>".
+BOT_STATUS_TEXT = "Steal a Galacticrot and its hella good omg guys you have to join the discord discord.gg/galacticrot"
+# Besides staff, members with this role may also send Discord server invite links (in any channel).
+INVITE_LINK_ROLE_ID = 1550536928812605694
+# The Manager alert for a blocked Discord invite is posted in this channel (falls back to the channel the invite was sent in).
+INVITE_ALERT_CHANNEL_ID = 1549961164262215761
 
 # Blacklisted-word escalation is counted over a rolling 30-day period.
 # Flagged messages are deleted and the Manager Team is pinged. 1-3: warn; 4: 30m; 5: 1h; 6: 6h; 7: 12h; 8+: 24h.
@@ -2339,10 +2345,7 @@ async def on_ready():
     db.commit()
     try:
         await bot.change_presence(
-            activity=discord.Streaming(
-                name="Steal A Galacticrot",
-                url="https://www.twitch.tv/discord",
-            ),
+            activity=discord.Game(name=BOT_STATUS_TEXT),   # shows as: Playing <BOT_STATUS_TEXT>
             status=discord.Status.online,
         )
     except Exception:
@@ -3584,12 +3587,13 @@ class SnipeBrowser(discord.ui.View):
         await interaction.response.edit_message(embed=self._embed(), view=self)
 
 
-def _can_post_invite_links(member, channel_id):
-    """Staff on the +perms ladder may post discord.gg invites only in partnership channels."""
+def _can_post_invite_links(member, channel_id=None):
+    """Only staff (anyone on the +perms ladder, owner, admins, special users) and members with
+    INVITE_LINK_ROLE_ID may post Discord server invites. They can post them in any channel."""
     if member is None:
         return False
-    if channel_id not in PARTNERSHIP_INVITE_CHANNEL_IDS:
-        return False
+    if any(role.id == INVITE_LINK_ROLE_ID for role in getattr(member, "roles", [])):
+        return True
     return (
         member.id in SPECIAL_USERS
         or member.id == getattr(member.guild, "owner_id", None)
@@ -3598,7 +3602,7 @@ def _can_post_invite_links(member, channel_id):
     )
 
 
-async def _delete_and_alert_managers(message, reason):
+async def _delete_and_alert_managers(message, reason, alert_channel_id=None):
     """Delete a flagged message, then ping the Manager Team in the same channel."""
     # Keep deleted slurs/invites out of +snipe.
     cleared_message_ids.add(message.id)
@@ -3620,8 +3624,20 @@ async def _delete_and_alert_managers(message, reason):
         color=ERROR_COLOR,
         timestamp=discord.utils.utcnow(),
     )
+    target = message.channel
+    if alert_channel_id:
+        found = message.guild.get_channel(alert_channel_id)
+        if found is None:
+            try:
+                found = await bot.fetch_channel(alert_channel_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                found = None
+        if found is not None:
+            target = found
+        else:
+            logger.warning("Alert channel %s not found; using %s instead", alert_channel_id, message.channel.id)
     try:
-        await message.channel.send(
+        await target.send(
             content=f"<@&{MANAGER_TEAM_ROLE_ID}>",
             embed=alert,
             allowed_mentions=discord.AllowedMentions(
@@ -3629,7 +3645,7 @@ async def _delete_and_alert_managers(message, reason):
             ),
         )
     except discord.HTTPException:
-        logger.exception("Could not alert the Manager Team in channel %s", message.channel.id)
+        logger.exception("Could not alert the Manager Team in channel %s", getattr(target, "id", "?"))
 
 
 async def filter_bad_content(message):
@@ -3647,24 +3663,21 @@ async def filter_bad_content(message):
     content = message.content
     lowered = content.lower()
 
-    # discord.gg invites: staff (perms roles) may post them ONLY in #partnerships.
-    # Everywhere else — including for high staff — invites are blocked.
+    # Discord server invites: only staff and the INVITE_LINK_ROLE_ID role may post them.
+    # Everyone else gets the message deleted and the Manager Team alerted.
     link_match = DISCORD_GG_INVITE_PATTERN.search(content)
     if link_match:
         if _can_post_invite_links(member, message.channel.id):
-            # Allowed partnership post — do not flag.
+            # Staff / invite-role member — do not flag.
             return False
         record_sanction(
             message.guild.id, message.author.id, bot.user.id if bot.user else 0,
             "Blacklisted Link", "Discord invite links are not allowed",
             details=f"Matched: {link_match.group(0)} | Original message: {content}",
         )
-        await _delete_and_alert_managers(message, "posted a Discord invite link")
+        await _delete_and_alert_managers(message, "posted a Discord invite link", alert_channel_id=INVITE_ALERT_CHANNEL_ID)
         try:
-            where = "here"
-            if PARTNERSHIP_INVITE_CHANNEL_IDS:
-                ch_mentions = ", ".join(f"<#{cid}>" for cid in PARTNERSHIP_INVITE_CHANNEL_IDS)
-                where = f"here (only staff can, in {ch_mentions})"
+            where = f"here (only staff and <@&{INVITE_LINK_ROLE_ID}> can)"
             notice = discord.Embed(
                 title="GALAXY  /  LINK FILTER",
                 description=(
@@ -16104,6 +16117,27 @@ except Exception:
     logger.exception("Could not set up the extra TTS tables")
 
 
+try:
+    db.execute("""CREATE TABLE IF NOT EXISTS tts_last_played (
+        guild_id INTEGER PRIMARY KEY,
+        message_id INTEGER NOT NULL
+    )""")
+    db.commit()
+except Exception:
+    logger.exception("Could not create tts_last_played")
+
+
+def _tts_mark_played(guild_id, message_id):
+    """Remember the newest chat message that was spoken. Only ever moves forward."""
+    if not message_id:
+        return
+    _tts_db_run(
+        "INSERT INTO tts_last_played(guild_id, message_id) VALUES(?,?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET message_id=MAX(message_id, excluded.message_id)",
+        (int(guild_id), int(message_id)),
+    )
+
+
 def _tts_settings_save(guild_id):
     """Save this server's TTS settings (autojoin is deliberately never saved: it starts OFF every restart)."""
     st = _tts_settings.get(guild_id)
@@ -16248,13 +16282,14 @@ async def _tts_announce(channel, text):
         pass
 
 
-def _tts_pack(text, guild_id, user_id, body=None):
+def _tts_pack(text, guild_id, user_id, body=None, mid=None):
     """Queue item: the text, that person's own voice key (or None) and their personal speed."""
     return {
         "text": text,
         "key": _tts_user_lang.get((guild_id, user_id)),
         "speed": _tts_user_speed.get((guild_id, user_id)),
         "body": body if body is not None else text,   # the message without "name said" (used by /replay)
+        "mid": mid,                                   # Discord message id (used to catch up after a restart)
     }
 
 
@@ -16268,6 +16303,7 @@ def _tts_apply_user_voice(settings, key):
     return merged
 
 
+_tts_shutting_down = False  # True while the bot is stopping for an update/restart
 _tts_manual_leave = set()  # guild_ids that explicitly left — do not auto-rejoin
 _tts_rejoin_tasks = {}  # guild_id -> asyncio.Task
 
@@ -16323,6 +16359,42 @@ async def _tts_connect_channel(guild, channel):
         return False
 
 
+TTS_CATCHUP_MAX_MESSAGES = 15
+TTS_CATCHUP_MAX_AGE_MIN = 5
+
+
+async def _tts_catch_up(guild, channel_id):
+    """After a restart/disconnect, read the chat that was typed while the bot was away (newest 5 minutes only)."""
+    try:
+        row = db.execute("SELECT message_id FROM tts_last_played WHERE guild_id=?", (guild.id,)).fetchone()
+        if not row:
+            return
+        last_id = int(row[0])
+        cutoff = discord.utils.utcnow() - timedelta(minutes=TTS_CATCHUP_MAX_AGE_MIN)
+        st = tts_get_settings(guild.id)
+        channel_ids = {channel_id}
+        if st.get("text_channel_id"):
+            channel_ids.add(st["text_channel_id"])
+        missed = []
+        for cid in channel_ids:
+            ch = guild.get_channel(cid)
+            if ch is None or not hasattr(ch, "history"):
+                continue
+            try:
+                async for m in ch.history(limit=TTS_CATCHUP_MAX_MESSAGES, after=discord.Object(id=last_id)):
+                    if m.created_at >= cutoff:
+                        missed.append(m)
+            except Exception as e:
+                logger.warning("TTS catch-up could not read %s: %s: %s", cid, type(e).__name__, e)
+        missed.sort(key=lambda m: m.id)
+        for m in missed[-TTS_CATCHUP_MAX_MESSAGES:]:
+            _tts_queue_message(m)   # same filters as live messages (bots, bans, prefix, required voice...)
+        if missed:
+            logger.info("TTS catch-up: queued up to %s missed message(s) in guild %s", len(missed), guild.id)
+    except Exception:
+        logger.exception("TTS catch-up failed guild=%s", guild.id)
+
+
 async def _tts_rejoin_loop(guild_id, channel_id):
     """Keep trying to sit in the sticky channel until leave or success."""
     delay = 2
@@ -16355,6 +16427,7 @@ async def _tts_rejoin_loop(guild_id, channel_id):
             if ok:
                 _tts_ensure_session(guild, channel_id)
                 logger.info("TTS re-joined sticky channel %s in guild %s", channel_id, guild_id)
+                asyncio.create_task(_tts_catch_up(guild, channel_id))
                 return
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60)
@@ -17032,6 +17105,7 @@ async def _tts_player(guild, queue, skip_event):
                 _tts_now[guild.id] = ready["text"]
                 if isinstance(ready.get("item"), dict):
                     _tts_last_item[guild.id] = ready["item"]
+                    _tts_mark_played(guild.id, ready["item"].get("mid"))
                 voice.play(discord.PCMAudio(io.BytesIO(pcm)), after=finished)
                 logger.info("TTS [%s] guild=%s %.1fs peak=%s text=%s",
                             ready["engine"], guild.id, seconds, ready["peak"], ready["text"][:80])
@@ -18139,6 +18213,7 @@ async def tts_replay_slash(interaction: discord.Interaction):
         if session["queue"].full():
             return False, "The queue is full. Wait a bit or `/clear`."
         again = dict(last)
+        again.pop("mid", None)
         again["text"] = last.get("body") or last.get("text") or ""
         if not again["text"]:
             return False, "There's nothing to replay yet."
@@ -18278,7 +18353,7 @@ def _tts_queue_message(message):
     else:
         spoken = text
     try:
-        session["queue"].put_nowait(_tts_pack(spoken, message.guild.id, message.author.id, body=text))
+        session["queue"].put_nowait(_tts_pack(spoken, message.guild.id, message.author.id, body=text, mid=message.id))
         logger.info("TTS queued guild=%s: %s", message.guild.id, spoken[:80])
     except asyncio.QueueFull:
         pass
@@ -18349,6 +18424,8 @@ async def _tts_voice_listener(member, before, after):
     guild = member.guild
     if bot.user is None:
         return
+    if _tts_shutting_down:
+        return   # we are leaving voice on purpose for an update; sticky stays on so we rejoin after
     if member.id != bot.user.id:
         await _tts_autojoin_check(member, before, after)
         return
@@ -18396,16 +18473,11 @@ bot.add_listener(_tts_voice_listener, "on_voice_state_update")
 
 async def _tts_on_ready_restore():
     """After host restart / reconnect, sit back in every sticky TTS channel."""
-    try:  # pre-load engines so the first message is read instantly
-        await asyncio.to_thread(lambda: (__import__("gtts"), tts_ffmpeg_path()))
-        try:
-            import edge_tts  # noqa: F401
-        except Exception:
-            pass
-        tts_opus_ready()
+    try:
+        tts_opus_ready()   # voice needs Opus loaded before we connect
     except Exception:
         pass
-    await asyncio.sleep(3)  # let guilds cache settle
+    await asyncio.sleep(1)  # rejoin loop keeps retrying if the guilds are not cached yet
     _problem = tts_davey_problem()
     if _problem:
         logger.error("TTS VOICE WILL BE SILENT: %s", _problem)
@@ -18415,6 +18487,14 @@ async def _tts_on_ready_restore():
             continue
         logger.info("TTS restore: guild=%s channel=%s", guild_id, channel_id)
         _tts_schedule_rejoin(guild_id, channel_id)
+    try:  # pre-load engines while we reconnect so the first message is read instantly
+        await asyncio.to_thread(lambda: (__import__("gtts"), tts_ffmpeg_path()))
+        try:
+            import edge_tts  # noqa: F401
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 bot.add_listener(_tts_on_ready_restore, "on_ready")
@@ -19309,9 +19389,45 @@ if not TOKEN:
     )
 
 # Exit right away when the host says stop/restart, so it can't hang on "Stopping".
+_stop_requested = False
+
+
+async def _tts_graceful_shutdown():
+    """Let the sentence that is being spoken finish, then leave voice cleanly.
+    Sticky stays on, so the bot rejoins by itself as soon as the update is done."""
+    global _tts_shutting_down
+    _tts_shutting_down = True
+    try:
+        clients = [g.voice_client for g in bot.guilds if g.voice_client is not None]
+        waited = 0.0
+        while waited < 3.0 and any(vc.is_playing() for vc in clients):
+            await asyncio.sleep(0.2)
+            waited += 0.2
+        await asyncio.wait_for(
+            asyncio.gather(*(vc.disconnect(force=True) for vc in clients), return_exceptions=True), timeout=2
+        )
+    except Exception:
+        pass
+
+
 def _exit_now(*_):
+    global _stop_requested
     print("Stop requested, shutting down.", flush=True)
-    os._exit(0)  # saved (committed) data is already on disk
+    if _stop_requested:
+        os._exit(0)   # second stop signal: go right now
+    _stop_requested = True
+    import threading
+    hard = threading.Timer(5.0, lambda: os._exit(0))   # never hang the host's "Stopping" state
+    hard.daemon = True
+    hard.start()
+    loop = getattr(bot, "loop", None)
+    if not isinstance(loop, asyncio.AbstractEventLoop) or not loop.is_running():
+        os._exit(0)
+    try:
+        fut = asyncio.run_coroutine_threadsafe(_tts_graceful_shutdown(), loop)
+        fut.add_done_callback(lambda _f: os._exit(0))   # saved (committed) data is already on disk
+    except Exception:
+        os._exit(0)
 
 
 signal.signal(signal.SIGINT, _exit_now)
