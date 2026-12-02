@@ -357,6 +357,23 @@ PING_BYPASS_STAFF_ROLE_IDS = {
 }
 # Final combined set used by the bot - don't edit this one.
 PING_BYPASS_ROLE_IDS = PING_BYPASS_EXTRA_ROLE_IDS | PING_BYPASS_STAFF_ROLE_IDS
+
+# =====================================================================
+# DIRECTOR-ONLY CHANNELS  (edit these whenever you want)
+#   Only Director+ may talk in these channels. Anyone else's message is
+#   deleted and they get pinged and told to stop talking there.
+#   - To ADD a channel:    new line:  1234567890123456789,  # name
+#   - To REMOVE a channel: delete its line (or put a # at the start)
+# =====================================================================
+DIRECTOR_ONLY_CHANNEL_IDS = {
+    1549958840198365254,  # director-only channel
+}
+# Roles counted as "Director+" for the channels above.
+DIRECTOR_PLUS_ROLE_IDS = {
+    ROLE_IDS["trial_director"], ROLE_IDS["head_director"],
+    ROLE_IDS["senior_drc"], ROLE_IDS["drc"], ROLE_IDS["axelle"], ROLE_IDS["dev"],
+    ROLE_IDS["main_founder"], ROLE_IDS["founder"], ROLE_IDS["co_owner"],
+}
 USER_MENTION_PATTERN = re.compile(r"<@!?(\d{15,22})>")
 
 
@@ -4397,6 +4414,21 @@ async def on_message(message):
         return
 
     if message.author.bot:
+        return
+    # Director-only channels: anyone below Director gets deleted and told to stop talking.
+    if message.channel.id in DIRECTOR_ONLY_CHANNEL_IDS and not has_any_role(message.author, DIRECTOR_PLUS_ROLE_IDS):
+        try:
+            await message.delete()
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            logger.warning("Could not delete message %s in director-only channel", message.id)
+        try:
+            await message.channel.send(
+                f"{message.author.mention} stop talking in this channel.",
+                allowed_mentions=discord.AllowedMentions(users=[message.author], roles=False, everyone=False),
+                delete_after=10,
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            logger.exception("Failed to send director-only warning in %s", message.channel.id)
         return
     # No-ping protection: only Director+ may ping the protected users.
     if not can_ping_protected_users(message.author):
