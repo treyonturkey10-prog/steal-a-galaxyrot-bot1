@@ -15930,7 +15930,7 @@ TTS_MAX_CHARS = 250
 TTS_QUEUE_LIMIT = 20
 TTS_DEFAULTS = {
     "language": "en",
-    "tld": "us",
+    "tld": "com",                  # gTTS default domain = exactly what the reference bot uses
     "voice": "en-US-JennyNeural",  # edge-tts BACKUP voice (used only if Google is unreachable)
     "engine": "google",            # "google" = Google girl voice (gTTS), the default
     "say_names": True,
@@ -15947,7 +15947,7 @@ TTS_DEFAULTS = {
 # Every entry below speaks with the GOOGLE GIRL voice (gTTS / Google Translate). The tld picks the
 # accent. The edge voice in each entry is a female voice used only if Google is unreachable.
 TTS_VOICES = {
-    "en-us": ("en-US-JennyNeural", "en", "us", "Google girl — English (US)"),
+    "en-us": ("en-US-JennyNeural", "en", "com", "Google girl — English (US)"),
     "en-uk": ("en-GB-SoniaNeural", "en", "co.uk", "Google girl — English (UK)"),
     "en-au": ("en-AU-NatashaNeural", "en", "com.au", "Google girl — English (Australia)"),
     "en-in": ("en-IN-NeerjaNeural", "en", "co.in", "Google girl — English (India)"),
@@ -16402,9 +16402,9 @@ _tts_gtts_skip_until = 0.0  # only set after EVERY gTTS retry failed; kept short
 #   3. Each piece is decoded on its own, trimmed of dead air, and joined with a tiny natural pause,
 #      so it sounds like one smooth sentence instead of choppy clips.
 #   4. If Google ever fails, a female edge-tts voice covers so the channel is never silent.
-TTS_GOOGLE_CHUNK_CHARS = 80
+TTS_GOOGLE_CHUNK_CHARS = 100
 TTS_GOOGLE_PARALLEL = 6
-TTS_GOOGLE_TEMPO = 1.10    # Google's voice is slow by default; 1.10 is quicker but still clear
+TTS_GOOGLE_TEMPO = 1.0     # 1.0 = Google's own speed (reference bot has speaking_rate None). Raise to 1.1 for faster.
 TTS_EDGE_TEMPO = 1.0       # edge voices are already brisk
 TTS_CACHE_MAX = 300        # remembered Google pieces (name announcements and repeated phrases are instant)
 _tts_mp3_cache = {}        # (lang, tld, piece) -> mp3 bytes   (oldest dropped first)
@@ -16500,7 +16500,7 @@ def _tts_gtts_fetch_sync(piece, lang, tld):
 async def _tts_google_pieces(text, settings):
     """Fetch every piece from Google in parallel. Returns [(mp3_bytes, pause_ms), ...] or raises."""
     lang = settings.get("language", "en")
-    tld = settings.get("tld", "us")
+    tld = settings.get("tld", "com")
     pieces = _tts_split_pieces(text)
     if not pieces:
         raise RuntimeError("nothing to say")
@@ -16609,14 +16609,16 @@ _TTS_FRAME = 3840  # 20ms of 48kHz stereo s16le
 
 # Voice polish. Google's voice is boxy/"phone-like" (nearly all its energy sits at 300-1000 Hz), so we
 # cut the rumble and the boxy low-mids and lift the clarity range where consonants live.
-TTS_VOICE_EQ = (
+TTS_VOICE_EQ = ""   # "" = raw Google voice, exactly like the reference bot. (Old crisp EQ is kept below in TTS_VOICE_EQ_CRISP.)
+TTS_VOICE_EQ_CRISP = (
     "highpass=f=95,"
-    "equalizer=f=140:t=q:w=0.9:g=-2.5,"     # less rumble / thump
-    "equalizer=f=450:t=q:w=1.0:g=-3,"       # less boxy / nasal
-    "equalizer=f=2800:t=q:w=0.9:g=4,"       # clearer words
-    "equalizer=f=4800:t=q:w=1.0:g=4.5,"     # crisp s / t / k sounds
-    "treble=g=3:f=7000"                     # a little air
+    "equalizer=f=140:t=q:w=0.9:g=-2.5,"
+    "equalizer=f=450:t=q:w=1.0:g=-3,"
+    "equalizer=f=2800:t=q:w=0.9:g=4,"
+    "equalizer=f=4800:t=q:w=1.0:g=4.5,"
+    "treble=g=3:f=7000"
 )
+TTS_NORMALIZE = False  # False = play Google's own volume (matches the reference). True = level every clip to a steady loudness.
 
 
 async def _tts_decode_pcm(data, tempo=1.0):
@@ -16625,7 +16627,13 @@ async def _tts_decode_pcm(data, tempo=1.0):
     if not exe:
         raise RuntimeError("ffmpeg not found. Add the imageio-ffmpeg package on the host.")
     trim = "silenceremove=start_periods=1:start_threshold=-48dB:detection=peak"
-    chain = f"atempo={tempo:.3f},{TTS_VOICE_EQ},{trim},areverse,{trim},areverse"
+    parts = []
+    if abs(tempo - 1.0) > 0.001:
+        parts.append(f"atempo={tempo:.3f}")
+    if TTS_VOICE_EQ:
+        parts.append(TTS_VOICE_EQ)
+    parts += [trim, "areverse", trim, "areverse"]
+    chain = ",".join(parts)
     proc = await asyncio.create_subprocess_exec(
         exe, "-nostdin", "-loglevel", "error", "-i", "pipe:0",
         "-vn", "-af", chain,
@@ -16774,7 +16782,8 @@ async def _tts_prepare(guild, item):
     _tts_last_peak[guild.id] = peak
     if peak < 40:
         raise RuntimeError(f"synthesized audio is silent (peak {peak}); TTS engine returned no sound")
-    pcm = await asyncio.to_thread(_tts_normalize_pcm, pcm)
+    if TTS_NORMALIZE:
+        pcm = await asyncio.to_thread(_tts_normalize_pcm, pcm)
     return {"pcm": _tts_pad_pcm(pcm), "engine": engine, "peak": peak, "text": text}
 
 
@@ -17069,7 +17078,7 @@ async def tts_say(member, text: str):
     name = tts_spoken_name(guild.id, member) if (
         settings.get("say_names") and _tts_needs_name(guild.id, member.id)
     ) else None
-    spoken = f"{name} says {cleaned}" if name else cleaned
+    spoken = f"{name} said {cleaned}" if name else cleaned
     session["queue"].put_nowait(_tts_pack(spoken, guild.id, member.id))
     return True, f"📢 Queued: *{cleaned[:80]}{'…' if len(cleaned) > 80 else ''}*"
 
@@ -17369,7 +17378,7 @@ async def tts_autojoin_slash(interaction: discord.Interaction, enabled: discord.
     await _tts_slash_safe(interaction, _run())
 
 
-@set_group.command(name="xsaid", description="Say who sent each message (\"Name says …\")")
+@set_group.command(name="xsaid", description="Say who sent each message (\"Name said …\")")
 @discord.app_commands.describe(enabled="Turn name announcements on or off")
 @discord.app_commands.choices(enabled=[
     discord.app_commands.Choice(name="on", value="on"),
@@ -17476,7 +17485,7 @@ async def tts_setup_slash(interaction: discord.Interaction, channel: discord.Tex
     await _tts_slash_safe(interaction, _run())
 
 
-@set_group.command(name="nick", description="Set how your name is spoken (\"Name says …\")")
+@set_group.command(name="nick", description="Set how your name is spoken (\"Name said …\")")
 @discord.app_commands.describe(name="Spoken name, or leave empty to reset to your display name")
 async def tts_nick_slash(interaction: discord.Interaction, name: str = None):
     async def _run():
@@ -17732,7 +17741,7 @@ def _tts_queue_message(message):
         return
     if settings.get("say_names") and _tts_needs_name(message.guild.id, message.author.id):
         name = tts_clean_text(tts_spoken_name(message.guild.id, message.author), settings) or "Someone"
-        spoken = f"{name} says {text}"
+        spoken = f"{name} said {text}"
     else:
         spoken = text
     try:
