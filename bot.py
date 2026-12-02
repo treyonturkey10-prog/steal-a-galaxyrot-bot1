@@ -11484,9 +11484,42 @@ def _find_role_exact(guild, name):
     return hits[0] if len(hits) == 1 else None
 
 
-def _find_role_fuzzy(guild, name):
-    """Exact role name first, then (3+ letters) a unique 'starts with', then a unique 'contains'.
-    Ambiguous partials return None so the bot never guesses between two roles."""
+def _role_similarity(wanted, name):
+    """0..1 similarity that forgives typos and a cut-off ending ("manage" for "manager")."""
+    import difflib
+    scores = [difflib.SequenceMatcher(None, wanted, name).ratio()]
+    if len(name) > len(wanted):
+        scores.append(difflib.SequenceMatcher(None, wanted, name[: len(wanted) + 1]).ratio())
+    return max(scores)
+
+
+def _find_role_typo(guild, name):
+    """Closest role name when the text has typos (e.g. "assitant staff manage" -> ASISTANT STAFF MANAGER).
+    Only answers when ONE role is clearly the best match, so it never guesses between two."""
+    wanted = _norm_name(name)
+    if len(wanted) < 4:
+        return None
+    scored = []
+    for r in guild.roles:
+        if r.is_default() or r.managed:
+            continue
+        rn = _norm_name(r.name)
+        if rn:
+            scored.append((_role_similarity(wanted, rn), r))
+    if not scored:
+        return None
+    scored.sort(key=lambda t: t[0], reverse=True)
+    best = scored[0]
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    if best[0] >= 0.80 and best[0] - second >= 0.08:
+        return best[1]
+    return None
+
+
+def _find_role_fuzzy(guild, name, typo=True):
+    """Exact role name first, then (3+ letters) a unique 'starts with', then a unique 'contains',
+    then (typo=True) the clearly closest spelling. Ambiguous partials return None so the bot never
+    guesses between two roles."""
     exact = _find_role_exact(guild, name)
     if exact is not None:
         return exact
@@ -11499,8 +11532,8 @@ def _find_role_fuzzy(guild, name):
         if len(hits) == 1:
             return hits[0]
         if len(hits) > 1:
-            return None
-    return None
+            return _find_role_typo(guild, name) if typo else None
+    return _find_role_typo(guild, name) if typo else None
 
 
 async def _find_member_fuzzy(guild, text):
@@ -11564,6 +11597,7 @@ async def _natural_give_parse(message, rest):
     # Nothing pinged: work it out from plain words.
     if not leftover:
         return None, None
+    is_reply = bool(message.reference and message.reference.message_id)
     pairs = []
     to_split = re.split(r"\s+to\s+", leftover, flags=re.I)
     if len(to_split) >= 2:                      # "<role> to <person>"
@@ -11571,18 +11605,32 @@ async def _natural_give_parse(message, rest):
     words = leftover.split()
     for i in range(1, len(words)):               # "<person> <role>"
         pairs.append((" ".join(words[:i]), " ".join(words[i:])))
-    for person_text, role_text in pairs:
-        r = _find_role_fuzzy(guild, _clean_give_text(role_text))
-        m = await _find_member_fuzzy(guild, person_text) if r else None
-        if m and r:
-            return m, r
-    # Reply: "give Event Host" (whole text is the role)
-    if message.reference and message.reference.message_id:
-        r = _find_role_fuzzy(guild, leftover)
+    # Reply + the whole text is exactly a role ("give Event Host")
+    if is_reply:
+        r = _find_role_exact(guild, leftover)
         if r:
             m = await _replied_member(message)
             if m:
                 return m, r
+    # Strict spelling first, then forgive typos ("give assitant staff manage").
+    for typo in (False, True):
+        if typo and is_reply:
+            r = _find_role_fuzzy(guild, leftover, typo=True)
+            if r:
+                m = await _replied_member(message)
+                if m:
+                    return m, r
+        for person_text, role_text in pairs:
+            r = _find_role_fuzzy(guild, _clean_give_text(role_text), typo=typo)
+            m = await _find_member_fuzzy(guild, person_text) if r else None
+            if m and r:
+                return m, r
+        if not typo and is_reply:
+            r = _find_role_fuzzy(guild, leftover, typo=False)
+            if r:
+                m = await _replied_member(message)
+                if m:
+                    return m, r
     return None, None
 
 
@@ -11711,6 +11759,7 @@ async def _natural_take_parse(message, rest):
 
     if not leftover:
         return None, None
+    is_reply = bool(message.reference and message.reference.message_id)
     pairs = []
     from_split = re.split(r"\s+(?:from|off)\s+", leftover, flags=re.I)
     if len(from_split) >= 2:                     # "<role> from <person>"
@@ -11718,17 +11767,30 @@ async def _natural_take_parse(message, rest):
     words = leftover.split()
     for i in range(1, len(words)):               # "<person> <role>"
         pairs.append((" ".join(words[:i]), " ".join(words[i:])))
-    for person_text, role_text in pairs:
-        r = _find_role_fuzzy(guild, _clean_take_text(role_text))
-        m = await _find_member_fuzzy(guild, person_text) if r else None
-        if m and r:
-            return m, r
-    if message.reference and message.reference.message_id:
-        r = _find_role_fuzzy(guild, leftover)
+    if is_reply:
+        r = _find_role_exact(guild, leftover)
         if r:
             m = await _replied_member(message)
             if m:
                 return m, r
+    for typo in (False, True):
+        if typo and is_reply:
+            r = _find_role_fuzzy(guild, leftover, typo=True)
+            if r:
+                m = await _replied_member(message)
+                if m:
+                    return m, r
+        for person_text, role_text in pairs:
+            r = _find_role_fuzzy(guild, _clean_take_text(role_text), typo=typo)
+            m = await _find_member_fuzzy(guild, person_text) if r else None
+            if m and r:
+                return m, r
+        if not typo and is_reply:
+            r = _find_role_fuzzy(guild, leftover, typo=False)
+            if r:
+                m = await _replied_member(message)
+                if m:
+                    return m, r
     return None, None
 
 
@@ -15869,7 +15931,8 @@ TTS_QUEUE_LIMIT = 20
 TTS_DEFAULTS = {
     "language": "en",
     "tld": "us",
-    "voice": "en-US-JennyNeural",  # edge-tts voice
+    "voice": "en-US-JennyNeural",  # edge-tts BACKUP voice (used only if Google is unreachable)
+    "engine": "google",            # "google" = Google girl voice (gTTS), the default
     "say_names": True,
     "required_role_id": None,
     "required_prefix": None,
@@ -15880,30 +15943,52 @@ TTS_DEFAULTS = {
     "max_repeated": 3,
     "autojoin": True,  # join a voice channel on its own when a member joins it
 }
-# Map short codes -> (edge voice, gTTS lang, gTTS tld, label)
+# Map short codes -> (edge voice used only as backup, gTTS lang, gTTS tld, label)
+# Every entry below speaks with the GOOGLE GIRL voice (gTTS / Google Translate). The tld picks the
+# accent. The edge voice in each entry is a female voice used only if Google is unreachable.
 TTS_VOICES = {
-    "en-us": ("en-US-JennyNeural", "en", "us", "English (US)"),
-    "en-us-male": ("en-US-GuyNeural", "en", "us", "English (US, male)"),
-    "en-uk": ("en-GB-SoniaNeural", "en", "co.uk", "English (UK)"),
-    "en-au": ("en-AU-NatashaNeural", "en", "com.au", "English (Australia)"),
-    "en-in": ("en-IN-NeerjaNeural", "en", "co.in", "English (India)"),
-    "es": ("es-ES-ElviraNeural", "es", "es", "Spanish (Spain)"),
-    "es-mx": ("es-MX-DaliaNeural", "es", "com.mx", "Spanish (Mexico)"),
-    "fr": ("fr-FR-DeniseNeural", "fr", "fr", "French"),
-    "de": ("de-DE-KatjaNeural", "de", "de", "German"),
-    "it": ("it-IT-ElsaNeural", "it", "it", "Italian"),
-    "pt-br": ("pt-BR-FranciscaNeural", "pt", "com.br", "Portuguese (Brazil)"),
-    "pt": ("pt-PT-RaquelNeural", "pt", "pt", "Portuguese (Portugal)"),
-    "nl": ("nl-NL-ColetteNeural", "nl", "nl", "Dutch"),
-    "pl": ("pl-PL-ZofiaNeural", "pl", "pl", "Polish"),
-    "ru": ("ru-RU-SvetlanaNeural", "ru", "ru", "Russian"),
-    "ja": ("ja-JP-NanamiNeural", "ja", "jp", "Japanese"),
-    "ko": ("ko-KR-SunHiNeural", "ko", "co.kr", "Korean"),
-    "zh-cn": ("zh-CN-XiaoxiaoNeural", "zh-CN", "com", "Chinese (Simplified)"),
-    "ar": ("ar-SA-ZariyahNeural", "ar", "com", "Arabic"),
-    "hi": ("hi-IN-SwaraNeural", "hi", "co.in", "Hindi"),
-    "tr": ("tr-TR-EmelNeural", "tr", "com.tr", "Turkish"),
+    "en-us": ("en-US-JennyNeural", "en", "us", "Google girl — English (US)"),
+    "en-uk": ("en-GB-SoniaNeural", "en", "co.uk", "Google girl — English (UK)"),
+    "en-au": ("en-AU-NatashaNeural", "en", "com.au", "Google girl — English (Australia)"),
+    "en-in": ("en-IN-NeerjaNeural", "en", "co.in", "Google girl — English (India)"),
+    "en-ca": ("en-CA-ClaraNeural", "en", "ca", "Google girl — English (Canada)"),
+    "en-ie": ("en-IE-EmilyNeural", "en", "ie", "Google girl — English (Ireland)"),
+    "en-za": ("en-ZA-LeahNeural", "en", "co.za", "Google girl — English (South Africa)"),
+    "en-ng": ("en-NG-EzinneNeural", "en", "com.ng", "Google girl — English (Nigeria)"),
+    "es": ("es-ES-ElviraNeural", "es", "es", "Google girl — Spanish (Spain)"),
+    "es-mx": ("es-MX-DaliaNeural", "es", "com.mx", "Google girl — Spanish (Mexico)"),
+    "es-us": ("es-US-PalomaNeural", "es", "us", "Google girl — Spanish (US)"),
+    "fr": ("fr-FR-DeniseNeural", "fr", "fr", "Google girl — French"),
+    "fr-ca": ("fr-CA-SylvieNeural", "fr", "ca", "Google girl — French (Canada)"),
+    "de": ("de-DE-KatjaNeural", "de", "de", "Google girl — German"),
+    "it": ("it-IT-ElsaNeural", "it", "it", "Google girl — Italian"),
+    "pt-br": ("pt-BR-FranciscaNeural", "pt", "com.br", "Google girl — Portuguese (Brazil)"),
+    "pt": ("pt-PT-RaquelNeural", "pt", "pt", "Google girl — Portuguese (Portugal)"),
+    "nl": ("nl-NL-ColetteNeural", "nl", "nl", "Google girl — Dutch"),
+    "pl": ("pl-PL-ZofiaNeural", "pl", "pl", "Google girl — Polish"),
+    "ru": ("ru-RU-SvetlanaNeural", "ru", "ru", "Google girl — Russian"),
+    "uk": ("uk-UA-PolinaNeural", "uk", "com", "Google girl — Ukrainian"),
+    "ja": ("ja-JP-NanamiNeural", "ja", "co.jp", "Google girl — Japanese"),
+    "ko": ("ko-KR-SunHiNeural", "ko", "co.kr", "Google girl — Korean"),
+    "zh-cn": ("zh-CN-XiaoxiaoNeural", "zh-CN", "com", "Google girl — Chinese (Simplified)"),
+    "zh-tw": ("zh-TW-HsiaoChenNeural", "zh-TW", "com", "Google girl — Chinese (Traditional)"),
+    "ar": ("ar-SA-ZariyahNeural", "ar", "com", "Google girl — Arabic"),
+    "hi": ("hi-IN-SwaraNeural", "hi", "co.in", "Google girl — Hindi"),
+    "tr": ("tr-TR-EmelNeural", "tr", "com.tr", "Google girl — Turkish"),
+    "id": ("id-ID-GadisNeural", "id", "co.id", "Google girl — Indonesian"),
+    "th": ("th-TH-PremwadeeNeural", "th", "com", "Google girl — Thai"),
+    "vi": ("vi-VN-HoaiMyNeural", "vi", "com.vn", "Google girl — Vietnamese"),
+    "sv": ("sv-SE-SofieNeural", "sv", "se", "Google girl — Swedish"),
+    "da": ("da-DK-ChristelNeural", "da", "dk", "Google girl — Danish"),
+    "fi": ("fi-FI-NooraNeural", "fi", "fi", "Google girl — Finnish"),
+    "cs": ("cs-CZ-VlastaNeural", "cs", "cz", "Google girl — Czech"),
+    "el": ("el-GR-AthinaNeural", "el", "gr", "Google girl — Greek"),
+    "ro": ("ro-RO-AlinaNeural", "ro", "ro", "Google girl — Romanian"),
+    "hu": ("hu-HU-NoemiNeural", "hu", "hu", "Google girl — Hungarian"),
+    # Not Google: the Google voice has no male option, so this one uses the edge-tts male voice.
+    "en-us-male": ("en-US-GuyNeural", "en", "us", "English (US, male — edge-tts, not Google)"),
 }
+TTS_EDGE_ONLY = {"en-us-male"}
 
 _tts_sessions = {}  # guild_id -> session dict
 _tts_settings = {}
@@ -15988,6 +16073,7 @@ def _tts_apply_user_voice(settings, key):
     edge_v, lang, tld, _label = TTS_VOICES[key]
     merged = dict(settings)
     merged["voice"], merged["language"], merged["tld"] = edge_v, lang, tld
+    merged["engine"] = "edge" if key in TTS_EDGE_ONLY else "google"
     return merged
 
 
@@ -16203,8 +16289,10 @@ def tts_missing_requirements():
         missing.append("davey")
     has_edge = importlib.util.find_spec("edge_tts") is not None
     has_gtts = importlib.util.find_spec("gtts") is not None
+    if not has_gtts:
+        missing.append("gTTS (this is the Google girl voice — add `gTTS` to your packages)")
     if not has_edge and not has_gtts:
-        missing.append("edge-tts (or gTTS)")
+        missing.append("edge-tts (backup voice)")
     if tts_ffmpeg_path() is None:
         missing.append("imageio-ffmpeg")
     return missing
@@ -16216,11 +16304,27 @@ def tts_get_settings(guild_id):
     return _tts_settings[guild_id]
 
 
+def _tts_clean_name(name):
+    """Make a display name readable for a voice: no emoji, [tags], | bars or fancy symbols."""
+    import unicodedata
+    name = unicodedata.normalize("NFKC", str(name or ""))   # fancy letters (𝕭𝖎𝖝, ＢＩＸ) -> plain letters
+    name = re.sub(r"[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E0-\U0001F1FF\uFE0F\u200d]+", " ", name)
+    name = re.sub(r"[\[\(\{<][^\]\)\}>]*[\]\)\}>]", " ", name)      # [TAG] (tag) {tag}
+    name = re.sub(r"[|/\\_~*`#@:;=+^<>]+", " ", name)
+    name = re.sub(r"[^\w\s'.\-]", " ", name)                            # leftover symbols / fancy punctuation
+    name = re.sub(r"\s+", " ", name).strip(" .-'")
+    return name
+
+
 def tts_spoken_name(guild_id, member):
     nick = _tts_nicks.get((guild_id, member.id))
     if nick:
         return nick
-    return member.display_name or member.name or "Someone"
+    for raw in (member.display_name, getattr(member, "global_name", None), member.name):
+        cleaned = _tts_clean_name(raw)
+        if len(cleaned) >= 2:
+            return cleaned[:32]
+    return "Someone"
 
 
 def tts_limit_repeats(text, max_rep):
@@ -16262,6 +16366,8 @@ def tts_clean_text(text, settings=None):
         contains_blocked_phrase(text, word) for word in BLACKLISTED_WORDS
     ):
         return ""
+    import unicodedata
+    text = unicodedata.normalize("NFKC", text)   # fancy letters read as normal words
     text = re.sub(r"https?://\S+", " link ", text)
     text = re.sub(r"<a?:(\w+):\d+>", r"\1", text)
     text = re.sub(r"<@!?(\d+)>", " someone ", text)
@@ -16288,56 +16394,211 @@ def tts_clean_text(text, settings=None):
 _tts_engine_info = {"engine": None, "gtts_error": None}
 _tts_gtts_skip_until = 0.0  # only set after EVERY gTTS retry failed; kept short so Google comes back fast
 
+# --- Google girl voice (gTTS = the Google Translate voice) -------------------------------------
+# How it works now:
+#   1. The message is cut into short natural pieces (sentences packed up to ~110 characters).
+#   2. Every piece is fetched from Google AT THE SAME TIME (one request each, no slow
+#      one-after-another downloads), and repeated pieces come straight from a cache.
+#   3. Each piece is decoded on its own, trimmed of dead air, and joined with a tiny natural pause,
+#      so it sounds like one smooth sentence instead of choppy clips.
+#   4. If Google ever fails, a female edge-tts voice covers so the channel is never silent.
+TTS_GOOGLE_CHUNK_CHARS = 110
+TTS_GOOGLE_PARALLEL = 4
+TTS_GOOGLE_TEMPO = 1.10    # Google's voice is slow by default; 1.10 is quicker but still clear
+TTS_EDGE_TEMPO = 1.0       # edge voices are already brisk
+TTS_CACHE_MAX = 300        # remembered Google pieces (name announcements and repeated phrases are instant)
+_tts_mp3_cache = {}        # (lang, tld, piece) -> mp3 bytes   (oldest dropped first)
 
-async def _tts_synthesize(text, path, settings):
-    """Write MP3 to path using the Google voice (gTTS). It retries a few times before giving up,
-    and edge-tts is only an emergency fallback so a Google hiccup never leaves the channel silent."""
-    import importlib.util
-    voice = settings.get("voice") or "en-US-JennyNeural"
-    errors = []
-    global _tts_gtts_skip_until
-    has_gtts = importlib.util.find_spec("gtts") is not None
-    if has_gtts and time.time() >= _tts_gtts_skip_until:
-        def _gtts():
-            from gtts import gTTS
-            gTTS(
-                text=text,
-                lang=settings.get("language", "en"),
-                tld=settings.get("tld", "us"),
-                slow=False,
-                timeout=10,
-            ).save(path)
-        for attempt in (1, 2, 3):
-            try:
-                await asyncio.wait_for(asyncio.to_thread(_gtts), timeout=12)
-                if os.path.isfile(path) and os.path.getsize(path) > 64:
-                    _tts_engine_info.update(engine="Google (gTTS)", gtts_error=None)
-                    return "gTTS"
-                errors.append(f"gTTS try {attempt}: empty file")
-            except Exception as e:
-                logger.warning("gTTS attempt %s failed: %s: %s", attempt, type(e).__name__, e)
-                errors.append(f"gTTS try {attempt}: {type(e).__name__}: {e}")
-                _tts_engine_info["gtts_error"] = f"{type(e).__name__}: {str(e)[:120]}"
-            await asyncio.sleep(0.4 * attempt)
-        _tts_gtts_skip_until = time.time() + 15
-    elif has_gtts:
-        errors.append("gTTS skipped (failed a moment ago)")
-    else:
-        errors.append("gTTS not installed (add `gTTS` to your packages to get the Google voice)")
-    if importlib.util.find_spec("edge_tts") is not None:
+
+def _tts_cache_get(key):
+    data = _tts_mp3_cache.pop(key, None)
+    if data is not None:
+        _tts_mp3_cache[key] = data  # move to newest
+    return data
+
+
+def _tts_cache_put(key, data):
+    _tts_mp3_cache.pop(key, None)
+    _tts_mp3_cache[key] = data
+    while len(_tts_mp3_cache) > TTS_CACHE_MAX:
+        _tts_mp3_cache.pop(next(iter(_tts_mp3_cache)))
+
+
+def _tts_split_pieces(text, limit=TTS_GOOGLE_CHUNK_CHARS):
+    """Cut text into pieces <= limit chars. Sentences stay whole when they fit, short ones are packed
+    together, long ones are cut at commas and then at spaces."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    if not text:
+        return []
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?…。！？])\s+", text) if s.strip()]
+    units = []
+    for s in sentences:
+        if len(s) <= limit:
+            units.append(s)
+            continue
+        clauses = [c.strip() for c in re.split(r"(?<=[,;:，、])\s+", s) if c.strip()]
+        for c in clauses:
+            if len(c) <= limit:
+                units.append(c)
+                continue
+            line = ""
+            for word in c.split(" "):
+                while len(word) > limit:           # one giant word (spam): hard cut
+                    if line:
+                        units.append(line)
+                        line = ""
+                    units.append(word[:limit])
+                    word = word[limit:]
+                if not line:
+                    line = word
+                elif len(line) + 1 + len(word) <= limit:
+                    line += " " + word
+                else:
+                    units.append(line)
+                    line = word
+            if line:
+                units.append(line)
+    pieces, cur = [], ""
+    for u in units:
+        if not cur:
+            cur = u
+        elif len(cur) + 1 + len(u) <= limit:
+            cur += " " + u
+        else:
+            pieces.append(cur)
+            cur = u
+    if cur:
+        pieces.append(cur)
+    return pieces
+
+
+def _tts_piece_pause_ms(piece):
+    end = piece.rstrip()[-1:]
+    if end in ".!?…。！？":
+        return 170
+    if end in ",;:，、":
+        return 110
+    return 70
+
+
+def _tts_gtts_fetch_sync(piece, lang, tld):
+    """One Google request for one short piece -> mp3 bytes."""
+    from gtts import gTTS
+    buf = io.BytesIO()
+    gTTS(
+        text=piece,
+        lang=lang,
+        tld=tld,
+        slow=False,
+        lang_check=False,
+        tokenizer_func=lambda t: [t],   # one request per piece (gTTS would otherwise split again)
+        timeout=10,
+    ).write_to_fp(buf)
+    return buf.getvalue()
+
+
+async def _tts_google_pieces(text, settings):
+    """Fetch every piece from Google in parallel. Returns [(mp3_bytes, pause_ms), ...] or raises."""
+    lang = settings.get("language", "en")
+    tld = settings.get("tld", "us")
+    pieces = _tts_split_pieces(text)
+    if not pieces:
+        raise RuntimeError("nothing to say")
+    sem = asyncio.Semaphore(TTS_GOOGLE_PARALLEL)
+
+    async def one(piece):
+        key = (lang, tld, piece)
+        cached = _tts_cache_get(key)
+        if cached:
+            return cached
+        last = None
+        async with sem:
+            for attempt in (1, 2, 3):
+                try:
+                    data = await asyncio.wait_for(
+                        asyncio.to_thread(_tts_gtts_fetch_sync, piece, lang, tld), timeout=12
+                    )
+                    if data and len(data) > 64:
+                        _tts_cache_put(key, data)
+                        return data
+                    last = RuntimeError("empty audio")
+                except Exception as e:
+                    last = e
+                    logger.warning("Google TTS attempt %s failed: %s: %s", attempt, type(e).__name__, e)
+                await asyncio.sleep(0.35 * attempt)
+        raise last or RuntimeError("Google TTS failed")
+
+    results = await asyncio.gather(*(one(p) for p in pieces))
+    return [(data, _tts_piece_pause_ms(p)) for data, p in zip(results, pieces)]
+
+
+async def _tts_edge_pieces(text, settings):
+    import edge_tts
+    handle, path = None, None
+    import tempfile
+    handle, path = tempfile.mkstemp(suffix=".mp3")
+    os.close(handle)
+    try:
+        voice = settings.get("voice") or "en-US-JennyNeural"
+        communicate = edge_tts.Communicate(text, voice)
+        await asyncio.wait_for(communicate.save(path), timeout=15)
+        with open(path, "rb") as fh:
+            data = fh.read()
+    finally:
         try:
-            import edge_tts
-            communicate = edge_tts.Communicate(text, voice)
-            await asyncio.wait_for(communicate.save(path), timeout=12)
-            if os.path.isfile(path) and os.path.getsize(path) > 64:
-                _tts_engine_info["engine"] = "edge-tts (fallback)"
-                return "edge-tts"
-            errors.append("edge-tts wrote empty file")
+            os.remove(path)
+        except OSError:
+            pass
+    if len(data) <= 64:
+        raise RuntimeError("edge-tts wrote empty file")
+    return [(data, 0)]
+
+
+async def _tts_synthesize(text, settings):
+    """Return (pieces, engine_name, tempo). pieces = [(mp3_bytes, pause_ms), ...].
+    Google girl voice first (unless that person's voice is an edge-only one); female edge voice as backup."""
+    import importlib.util
+    global _tts_gtts_skip_until
+    errors = []
+    has_gtts = importlib.util.find_spec("gtts") is not None
+    has_edge = importlib.util.find_spec("edge_tts") is not None
+    prefer_edge = settings.get("engine") == "edge" and has_edge
+
+    async def google():
+        global _tts_gtts_skip_until
+        if not has_gtts:
+            errors.append("gTTS not installed (add `gTTS` to your packages to get the Google girl voice)")
+            return None
+        if time.time() < _tts_gtts_skip_until:
+            errors.append("Google skipped (failed a moment ago)")
+            return None
+        try:
+            pieces = await _tts_google_pieces(text, settings)
+            _tts_engine_info.update(engine="Google girl (gTTS)", gtts_error=None)
+            return pieces, "gTTS", TTS_GOOGLE_TEMPO
+        except Exception as e:
+            _tts_engine_info["gtts_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            errors.append(f"gTTS: {type(e).__name__}: {e}")
+            _tts_gtts_skip_until = time.time() + 15
+            return None
+
+    async def edge():
+        if not has_edge:
+            errors.append("edge-tts not installed")
+            return None
+        try:
+            pieces = await _tts_edge_pieces(text, settings)
+            _tts_engine_info["engine"] = "edge-tts" + ("" if prefer_edge else " (backup)")
+            return pieces, "edge-tts", TTS_EDGE_TEMPO
         except Exception as e:
             logger.exception("edge-tts failed")
             errors.append(f"edge-tts: {type(e).__name__}: {e}")
-    else:
-        errors.append("edge-tts not installed")
+            return None
+
+    for engine in ((edge, google) if prefer_edge else (google, edge)):
+        got = await engine()
+        if got:
+            return got
     raise RuntimeError(" | ".join(errors) if errors else "TTS engine failed")
 
 
@@ -16346,20 +16607,23 @@ _tts_joining = set()  # guild_ids currently inside tts_join (rejoin loop waits)
 _TTS_FRAME = 3840  # 20ms of 48kHz stereo s16le
 
 
-async def _tts_decode_pcm(path):
-    """Decode any audio file to raw s16le / 48kHz / stereo PCM in memory."""
+async def _tts_decode_pcm(data, tempo=1.0):
+    """Decode mp3 bytes to raw s16le / 48kHz / stereo PCM in memory, with silence trimmed off both ends."""
     exe = tts_ffmpeg_path()
     if not exe:
         raise RuntimeError("ffmpeg not found. Add the imageio-ffmpeg package on the host.")
+    trim = "silenceremove=start_periods=1:start_threshold=-48dB:detection=peak"
+    chain = f"atempo={tempo:.3f},{trim},areverse,{trim},areverse"
     proc = await asyncio.create_subprocess_exec(
-        exe, "-nostdin", "-loglevel", "error", "-i", path,
-        "-vn", "-af", "atempo=1.12,silenceremove=start_periods=1:start_threshold=-50dB",
+        exe, "-nostdin", "-loglevel", "error", "-i", "pipe:0",
+        "-vn", "-af", chain,
         "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
+        stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=40)
+        out, err = await asyncio.wait_for(proc.communicate(input=data), timeout=40)
     except asyncio.TimeoutError:
         try:
             proc.kill()
@@ -16458,7 +16722,6 @@ async def _tts_ensure_dave(guild, voice):
 
 async def _tts_prepare(guild, item):
     """Turn a queue item into ready-to-play PCM (runs while the previous clip is still playing)."""
-    import tempfile
     if isinstance(item, dict):
         text, user_key = item.get("text") or "", item.get("key")
     else:
@@ -16466,16 +16729,17 @@ async def _tts_prepare(guild, item):
     if not text:
         return None
     settings = _tts_apply_user_voice(tts_get_settings(guild.id), user_key)
-    handle, path = tempfile.mkstemp(suffix=".mp3")
-    os.close(handle)
-    try:
-        engine = await _tts_synthesize(text, path, settings)
-        pcm = await _tts_decode_pcm(path)
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    pieces, engine, tempo = await _tts_synthesize(text, settings)
+    decoded = await asyncio.gather(*(_tts_decode_pcm(data, tempo) for data, _pause in pieces))
+    parts = []
+    for (_data, pause_ms), chunk in zip(pieces, decoded):
+        chunk = chunk[: len(chunk) - (len(chunk) % 4)]
+        if not chunk:
+            continue
+        parts.append(chunk)
+        if pause_ms:
+            parts.append(b"\x00" * (int(48000 * pause_ms / 1000) * 4))
+    pcm = b"".join(parts)
     if len(pcm) < _TTS_FRAME * 5:
         raise RuntimeError("decoded audio is empty/too short")
     peak = await asyncio.to_thread(_tts_pcm_peak, pcm)
@@ -17586,6 +17850,876 @@ async def _tts_on_ready_restore():
 bot.add_listener(_tts_on_ready_restore, "on_ready")
 
 
+
+
+# #############################################################################
+# NATIVE GIVEAWAYS  —  /giveaway create | end | reroll | cancel | list
+#
+#  /giveaway create  duration winners prize  [channel] [host] [description] [required_role]
+#                    [bypass_role] [winner_role] [extra_entries] [require_boost] [min_server_days]
+#                    [min_account_days] [ping_role] [dm_winners] [image] [thumbnail] [color] [end_color]
+#  Prefix quick form:  +gcreate 1h 2 Nitro Classic     (duration, winners, prize)
+#                      +gend <id>  +greroll <id> [count]  +gcancel <id>  +glist
+#
+#  * Members join with the 🎉 button (press again to leave). Everything is saved in the database,
+#    so giveaways survive restarts and finish on time even if the bot was offline.
+#  * If the prize reads like Galaxy Coins ("5000 galaxy coins", "10k coins") the winners are PAID
+#    AUTOMATICALLY when it ends (and on reroll, the new winners are paid).
+#  * extra_entries format:  @VIP:3, @Booster:5   (the member gets that many entries in total)
+#  * Who can use it: Perm GIVEAWAY_MIN_RANK+, server owner, Discord admins and special users.
+# #############################################################################
+GIVEAWAY_MIN_RANK = 4                 # change this number to open/close the commands to more staff
+GW_BUTTON_ID = "galaxy_gw:enter"
+GW_MIN_SECONDS = 10
+GW_MAX_SECONDS = 90 * 86400
+GW_DEFAULT_COLOR = 0x8A63FF
+GW_END_COLOR = 0x4B4658
+
+db.execute("""CREATE TABLE IF NOT EXISTS native_giveaways (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER,
+    host_id INTEGER NOT NULL,
+    creator_id INTEGER NOT NULL,
+    prize TEXT NOT NULL,
+    winners INTEGER NOT NULL DEFAULT 1,
+    ends_at REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    config TEXT NOT NULL DEFAULT '{}',
+    winner_ids TEXT NOT NULL DEFAULT '[]',
+    coin_amount INTEGER,
+    created_at REAL NOT NULL
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS native_giveaway_entries (
+    giveaway_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    entries INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (giveaway_id, user_id)
+)""")
+db.commit()
+
+_GW_COLS = ("id, guild_id, channel_id, message_id, host_id, creator_id, prize, winners, ends_at, "
+            "status, config, winner_ids, coin_amount, created_at")
+
+
+def _gw_row(raw):
+    if not raw:
+        return None
+    keys = [c.strip() for c in _GW_COLS.split(",")]
+    row = dict(zip(keys, raw))
+    try:
+        row["config"] = json.loads(row["config"] or "{}")
+    except Exception:
+        row["config"] = {}
+    try:
+        row["winner_ids"] = [int(x) for x in json.loads(row["winner_ids"] or "[]")]
+    except Exception:
+        row["winner_ids"] = []
+    return row
+
+
+def _gw_get(gid):
+    return _gw_row(db.execute(f"SELECT {_GW_COLS} FROM native_giveaways WHERE id=?", (int(gid),)).fetchone())
+
+
+def _gw_by_message(message_id):
+    return _gw_row(db.execute(
+        f"SELECT {_GW_COLS} FROM native_giveaways WHERE message_id=?", (int(message_id),)).fetchone())
+
+
+def _gw_entry_count(gid):
+    row = db.execute("SELECT COUNT(*), COALESCE(SUM(entries),0) FROM native_giveaway_entries WHERE giveaway_id=?",
+                     (int(gid),)).fetchone()
+    return int(row[0]), int(row[1])
+
+
+def _gw_can_manage(member):
+    if member is None or getattr(member, "guild", None) is None:
+        return False
+    return (
+        member.id in SPECIAL_USERS
+        or member.id == member.guild.owner_id
+        or member.guild_permissions.administrator
+        or has_staff_rank(member, GIVEAWAY_MIN_RANK)
+    )
+
+
+def _gw_parse_duration(text):
+    """'1h', '30m', '2d', '1d 12h', '1h30m', or a bare number (= minutes)."""
+    text = (text or "").strip().lower()
+    tokens = re.findall(r"\d+(?:\.\d+)?\s*[a-z]+|\d+", text)
+    if not tokens or re.sub(r"[\s,]+", "", "".join(tokens)) != re.sub(r"[\s,]+", "", text):
+        raise ValueError("Use a duration like `30m`, `2h`, `1d`, or `1d 12h`.")
+    total = sum(parse_duration_seconds(t.replace(" ", "")) for t in tokens)
+    if total < GW_MIN_SECONDS:
+        raise ValueError(f"The giveaway has to last at least {GW_MIN_SECONDS} seconds.")
+    if total > GW_MAX_SECONDS:
+        raise ValueError("The giveaway can't last longer than 90 days.")
+    return total
+
+
+def _gw_parse_color(text, default):
+    text = (text or "").strip().lstrip("#")
+    if not text:
+        return default
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", text):
+        raise ValueError("Colors must be a hex code like `#8A63FF`.")
+    return int(text, 16)
+
+
+def _gw_parse_extra_entries(text):
+    """'@VIP:3, @Booster:5' -> {role_id: total_entries}. Raises ValueError on junk."""
+    out = {}
+    if not text or not text.strip():
+        return out
+    for part in re.split(r"[,\n;]+", text):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.search(r"<@&(\d{15,22})>\s*[:=x*]?\s*(\d{1,2})", part) or re.search(r"(\d{15,22})\s*[:=x*]\s*(\d{1,2})", part)
+        if not m:
+            raise ValueError("extra_entries looks like `@VIP:3, @Booster:5` (role, then total entries).")
+        out[str(int(m.group(1)))] = max(1, min(50, int(m.group(2))))
+    return out
+
+
+def _gw_url_ok(url):
+    return bool(url) and re.match(r"^https?://\S+$", url.strip()) is not None
+
+
+def _gw_requirement_lines(cfg):
+    lines = []
+    req = cfg.get("required_roles") or []
+    if req:
+        lines.append("Must have " + " and ".join(f"<@&{r}>" for r in req))
+    if cfg.get("require_boost"):
+        lines.append("Must be a **server booster**")
+    if cfg.get("min_server_days"):
+        lines.append(f"In the server for **{cfg['min_server_days']}+ days**")
+    if cfg.get("min_account_days"):
+        lines.append(f"Discord account **{cfg['min_account_days']}+ days** old")
+    bypass = cfg.get("bypass_roles") or []
+    if lines and bypass:
+        lines.append("Bypass: " + ", ".join(f"<@&{r}>" for r in bypass))
+    extra = cfg.get("extra_entries") or {}
+    if extra:
+        lines.append("Bonus entries: " + ", ".join(f"<@&{r}> **{n}x**" for r, n in extra.items()))
+    return lines
+
+
+def _gw_embed(row, *, state="active", n_entries=None):
+    """state: active | ended | cancelled"""
+    cfg = row["config"]
+    ends = int(row["ends_at"])
+    color = discord.Color(cfg.get("color", GW_DEFAULT_COLOR) if state == "active"
+                          else cfg.get("end_color", GW_END_COLOR))
+    title = (row["prize"] or "Giveaway")[:250]
+    if state == "ended":
+        title = "🎉 " + title
+    elif state == "cancelled":
+        title = "🚫 " + title
+    lines = []
+    if cfg.get("description"):
+        lines.append(cfg["description"][:900])
+        lines.append("")
+    if state == "active":
+        lines.append(f"Click **🎉 Enter Giveaway** below to join!")
+        lines.append("")
+        lines.append(f"**Ends:** <t:{ends}:R> (<t:{ends}:f>)")
+    elif state == "ended":
+        lines.append(f"**Ended:** <t:{ends}:R>")
+    else:
+        lines.append("**This giveaway was cancelled.**")
+    lines.append(f"**Hosted by:** <@{row['host_id']}>")
+    lines.append(f"**Winners:** {row['winners']}")
+    if n_entries is None:
+        n_entries = _gw_entry_count(row["id"])[0]
+    lines.append(f"**Entries:** {n_entries}")
+    if state == "ended":
+        wins = row["winner_ids"]
+        lines.append("**Winner" + ("s" if len(wins) != 1 else "") + ":** " +
+                     (", ".join(f"<@{u}>" for u in wins) if wins else "No valid entries"))
+    reqs = _gw_requirement_lines(cfg)
+    if reqs and state == "active":
+        lines.append("")
+        lines.append("**Requirements**")
+        lines.extend(f"• {r}" for r in reqs)
+    embed = discord.Embed(title=title, description="\n".join(lines)[:4000], color=color)
+    embed.timestamp = datetime.fromtimestamp(row["ends_at"], tz=timezone.utc)
+    embed.set_footer(text=f"GALAXY  ·  GIVEAWAY  ·  ID {row['id']}  ·  " + ("Ends" if state == "active" else "Ended"))
+    if cfg.get("image"):
+        embed.set_image(url=cfg["image"])
+    if cfg.get("thumbnail"):
+        embed.set_thumbnail(url=cfg["thumbnail"])
+    return embed
+
+
+class GiveawayEnterView(discord.ui.View):
+    """One persistent button shared by every giveaway (looked up by the message it sits on)."""
+
+    def __init__(self, disabled=False):
+        super().__init__(timeout=None)
+        self.enter_button.disabled = disabled
+        if disabled:
+            self.enter_button.label = "Giveaway ended"
+
+    @discord.ui.button(label="Enter Giveaway", emoji="🎉", style=discord.ButtonStyle.primary, custom_id=GW_BUTTON_ID)
+    async def enter_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await _gw_handle_enter(interaction)
+        except Exception:
+            logger.exception("Giveaway enter failed")
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send("Something went wrong entering. Try again in a moment.", ephemeral=True)
+                else:
+                    await interaction.response.send_message("Something went wrong entering. Try again in a moment.", ephemeral=True)
+            except Exception:
+                pass
+
+
+class _GwLeaveView(discord.ui.View):
+    def __init__(self, gid, user_id):
+        super().__init__(timeout=60)
+        self.gid, self.user_id = gid, user_id
+
+    @discord.ui.button(label="Leave giveaway", style=discord.ButtonStyle.danger)
+    async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.user_id:
+            return await interaction.response.send_message("This button isn't yours.", ephemeral=True)
+        row = _gw_get(self.gid)
+        if not row or row["status"] != "active":
+            return await interaction.response.edit_message(content="That giveaway has already ended.", view=None)
+        db.execute("DELETE FROM native_giveaway_entries WHERE giveaway_id=? AND user_id=?", (self.gid, self.user_id))
+        db.commit()
+        _gw_refresh_soon(self.gid)
+        await interaction.response.edit_message(content="You left the giveaway.", view=None)
+
+
+def _gw_check_entry(member, cfg):
+    """Returns (ok, reason, entries)."""
+    role_ids = {r.id for r in member.roles}
+    bonus = 1
+    for rid, n in (cfg.get("extra_entries") or {}).items():
+        if int(rid) in role_ids:
+            bonus = max(bonus, int(n))
+    if role_ids & {int(r) for r in (cfg.get("bypass_roles") or [])}:
+        return True, "", bonus
+    missing = [int(r) for r in (cfg.get("required_roles") or []) if int(r) not in role_ids]
+    if missing:
+        return False, "You need " + " and ".join(f"<@&{r}>" for r in missing) + " to enter.", 0
+    if cfg.get("require_boost") and not member.premium_since:
+        return False, "This giveaway is for **server boosters** only.", 0
+    now = datetime.now(timezone.utc)
+    if cfg.get("min_server_days") and member.joined_at:
+        have = (now - member.joined_at).days
+        if have < int(cfg["min_server_days"]):
+            return False, f"You need to be in the server for **{cfg['min_server_days']}+ days** (you're at {have}).", 0
+    if cfg.get("min_account_days"):
+        have = (now - member.created_at).days
+        if have < int(cfg["min_account_days"]):
+            return False, f"Your Discord account must be **{cfg['min_account_days']}+ days** old.", 0
+    return True, "", bonus
+
+
+async def _gw_handle_enter(interaction):
+    if interaction.guild is None or interaction.message is None:
+        return
+    row = _gw_by_message(interaction.message.id)
+    if row is None:
+        return await interaction.response.send_message("I can't find this giveaway any more.", ephemeral=True)
+    if row["status"] != "active" or row["ends_at"] <= time.time():
+        return await interaction.response.send_message("This giveaway has already ended.", ephemeral=True)
+    member = interaction.user if isinstance(interaction.user, discord.Member) else interaction.guild.get_member(interaction.user.id)
+    if member is None or member.bot:
+        return await interaction.response.send_message("You can't enter this giveaway.", ephemeral=True)
+    ok, reason, entries = _gw_check_entry(member, row["config"])
+    if not ok:
+        return await interaction.response.send_message("❌ " + reason, ephemeral=True,
+                                                        allowed_mentions=discord.AllowedMentions.none())
+    already = db.execute("SELECT entries FROM native_giveaway_entries WHERE giveaway_id=? AND user_id=?",
+                         (row["id"], member.id)).fetchone()
+    if already:
+        return await interaction.response.send_message(
+            f"You're already in this giveaway ({int(already[0])} {'entry' if int(already[0]) == 1 else 'entries'}).",
+            ephemeral=True, view=_GwLeaveView(row["id"], member.id))
+    db.execute("INSERT OR REPLACE INTO native_giveaway_entries(giveaway_id, user_id, entries) VALUES(?,?,?)",
+               (row["id"], member.id, entries))
+    db.commit()
+    _gw_refresh_soon(row["id"])
+    extra = f" You have **{entries} entries**!" if entries > 1 else ""
+    await interaction.response.send_message(f"✅ You're in! Good luck 🍀{extra}", ephemeral=True)
+
+
+_gw_refresh_pending = set()
+
+
+def _gw_refresh_soon(gid):
+    """Update the entry count on the giveaway message (batched so a rush of clicks is one edit)."""
+    if gid in _gw_refresh_pending:
+        return
+    _gw_refresh_pending.add(gid)
+    asyncio.create_task(_gw_refresh_later(gid))
+
+
+async def _gw_fetch_message(row):
+    guild = bot.get_guild(row["guild_id"])
+    channel = guild.get_channel(row["channel_id"]) if guild else None
+    if channel is None or not row.get("message_id"):
+        return None, channel
+    try:
+        return await channel.fetch_message(row["message_id"]), channel
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        return None, channel
+
+
+async def _gw_refresh_later(gid):
+    try:
+        await asyncio.sleep(8)
+    finally:
+        _gw_refresh_pending.discard(gid)
+    try:
+        row = _gw_get(gid)
+        if not row or row["status"] != "active":
+            return
+        msg, _ch = await _gw_fetch_message(row)
+        if msg:
+            await msg.edit(embed=_gw_embed(row))
+    except Exception:
+        logger.exception("Giveaway refresh failed for %s", gid)
+
+
+def _gw_weighted_sample(pool, k):
+    pool = list(pool)
+    picked = []
+    while pool and len(picked) < k:
+        total = sum(n for _u, n in pool)
+        roll = random.uniform(0, total)
+        acc = 0
+        for i, (uid, n) in enumerate(pool):
+            acc += n
+            if roll <= acc:
+                picked.append(uid)
+                pool.pop(i)
+                break
+        else:
+            picked.append(pool.pop()[0])
+    return picked
+
+
+async def gw_finish(gid, *, reroll=False, count=None):
+    """End a giveaway (or reroll an ended one). Returns the list of winner ids, or None if nothing happened."""
+    row = _gw_get(gid)
+    if row is None:
+        return None
+    if reroll:
+        if row["status"] != "ended":
+            return None
+    else:
+        cur = db.execute("UPDATE native_giveaways SET status='ended' WHERE id=? AND status='active'", (int(gid),))
+        db.commit()
+        if cur.rowcount != 1:
+            return None   # someone else already ended it
+        row = _gw_get(gid)
+
+    guild = bot.get_guild(row["guild_id"])
+    cfg = row["config"]
+    entries = db.execute("SELECT user_id, entries FROM native_giveaway_entries WHERE giveaway_id=?",
+                         (row["id"],)).fetchall()
+    previous = set(int(x) for x in cfg.get("all_winners", [])) if reroll else set()
+    pool = []
+    for uid, n in entries:
+        if int(uid) in previous:
+            continue
+        member = guild.get_member(int(uid)) if guild else None
+        if member is None or member.bot:
+            continue   # left the server
+        pool.append((int(uid), int(n)))
+    want = int(count or row["winners"])
+    winners = _gw_weighted_sample(pool, want)
+
+    cfg["all_winners"] = sorted(previous | set(winners))
+    db.execute("UPDATE native_giveaways SET winner_ids=?, config=? WHERE id=?",
+               (json.dumps(winners), json.dumps(cfg), row["id"]))
+    db.commit()
+    row = _gw_get(gid)
+
+    # ---- pay coin prizes (once per winner, guarded by the status flag above) ----
+    paid_text = ""
+    amount = row.get("coin_amount")
+    if amount and winners and guild:
+        paid = 0
+        for uid in winners:
+            try:
+                change_coins(guild.id, uid, int(amount))
+                paid += 1
+            except Exception:
+                logger.exception("Giveaway %s: could not pay coins to %s", gid, uid)
+        if paid:
+            paid_text = f"\n💰 **{int(amount):,} Galaxy Coins** were added to " + ("their balance." if paid == 1 else "each winner's balance.")
+
+    # ---- winner role ----
+    role_id = cfg.get("winner_role")
+    if role_id and guild:
+        role = guild.get_role(int(role_id))
+        if role:
+            for uid in winners:
+                m = guild.get_member(uid)
+                if m:
+                    try:
+                        await m.add_roles(role, reason=f"Won giveaway #{row['id']}")
+                    except (discord.Forbidden, discord.HTTPException):
+                        logger.warning("Giveaway %s: could not give winner role to %s", gid, uid)
+
+    msg, channel = await _gw_fetch_message(row)
+    n_entries = len(entries)
+    if msg:
+        try:
+            await msg.edit(content=None, embed=_gw_embed(row, state="ended", n_entries=n_entries),
+                           view=GiveawayEnterView(disabled=True))
+        except (discord.Forbidden, discord.HTTPException):
+            logger.warning("Giveaway %s: could not edit the ended message", gid)
+
+    if channel:
+        try:
+            if winners:
+                mentions = ", ".join(f"<@{u}>" for u in winners)
+                head = "🔁 **Reroll!**" if reroll else "🎉"
+                await channel.send(
+                    f"{head} Congratulations {mentions}! You won **{row['prize']}**!{paid_text}",
+                    reference=msg if msg else None,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+            else:
+                await channel.send(
+                    f"😔 No valid entries for **{row['prize']}**, so there is no winner.",
+                    reference=msg if msg else None, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.Forbidden, discord.HTTPException):
+            logger.warning("Giveaway %s: could not post the winner message", gid)
+
+    if cfg.get("dm_winners", True) and msg:
+        for uid in winners:
+            user = guild.get_member(uid) if guild else None
+            if user:
+                try:
+                    await user.send(embed=build_galaxy_embed(
+                        f"🎉 You won **{row['prize']}** in **{guild.name}**!\n[Jump to the giveaway]({msg.jump_url})"
+                        + paid_text,
+                        title="GALAXY  /  YOU WON", color=SUCCESS_COLOR, footer="GALAXY  ·  GIVEAWAY"))
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
+    if guild:
+        try:
+            await send_mod_log(guild, f"🎁 **Giveaway {'rerolled' if reroll else 'ended'}** (#{row['id']})\n"
+                                      f"Prize: {row['prize']}\nWinners: {', '.join(str(u) for u in winners) or 'none'}")
+        except Exception:
+            pass
+    return winners
+
+
+async def gw_create(guild, creator, channel, *, duration, winners, prize, host=None, description=None,
+                    required_role=None, bypass_role=None, winner_role=None, extra_entries=None,
+                    require_boost=False, min_server_days=0, min_account_days=0, ping_role=None,
+                    dm_winners=True, image=None, thumbnail=None, color=None, end_color=None):
+    """Shared by /giveaway create and +gcreate. Returns (ok, text_or_message)."""
+    try:
+        seconds = _gw_parse_duration(duration)
+        color_v = _gw_parse_color(color, GW_DEFAULT_COLOR)
+        end_color_v = _gw_parse_color(end_color, GW_END_COLOR)
+        extra = _gw_parse_extra_entries(extra_entries)
+    except ValueError as exc:
+        return False, str(exc)
+    prize = re.sub(r"\s+", " ", prize or "").strip()
+    if not prize:
+        return False, "Tell me what the prize is."
+    if len(prize) > 200:
+        return False, "Keep the prize under 200 characters."
+    if not 1 <= int(winners) <= 50:
+        return False, "Winners must be between 1 and 50."
+    if image and not _gw_url_ok(image):
+        return False, "`image` must be a direct link starting with http(s)://."
+    if thumbnail and not _gw_url_ok(thumbnail):
+        return False, "`thumbnail` must be a direct link starting with http(s)://."
+    me = guild.me
+    perms = channel.permissions_for(me)
+    if not (perms.send_messages and perms.embed_links and perms.view_channel):
+        return False, f"I need **View Channel, Send Messages and Embed Links** in {channel.mention}."
+    if winner_role and winner_role >= me.top_role:
+        return False, f"I can't hand out {winner_role.mention} (it is above my highest role). Move my role above it first."
+
+    cfg = {
+        "description": (description or "").strip()[:900] or None,
+        "required_roles": [required_role.id] if required_role else [],
+        "bypass_roles": [bypass_role.id] if bypass_role else [],
+        "winner_role": winner_role.id if winner_role else None,
+        "extra_entries": extra,
+        "require_boost": bool(require_boost),
+        "min_server_days": int(min_server_days or 0),
+        "min_account_days": int(min_account_days or 0),
+        "dm_winners": bool(dm_winners),
+        "image": image.strip() if image else None,
+        "thumbnail": thumbnail.strip() if thumbnail else None,
+        "color": color_v,
+        "end_color": end_color_v,
+    }
+    coin_amount = parse_galaxy_coin_amount(prize)
+    ends_at = time.time() + seconds
+    host_id = (host or creator).id
+    cur = db.execute(
+        "INSERT INTO native_giveaways(guild_id, channel_id, host_id, creator_id, prize, winners, ends_at, status, "
+        "config, winner_ids, coin_amount, created_at) VALUES(?,?,?,?,?,?,?,'active',?,'[]',?,?)",
+        (guild.id, channel.id, host_id, creator.id, prize, int(winners), ends_at, json.dumps(cfg),
+         coin_amount, time.time()),
+    )
+    db.commit()
+    gid = cur.lastrowid
+    row = _gw_get(gid)
+    # Always ping the giveaway ping role (or the role chosen in ping_role) when the giveaway is posted.
+    if ping_role is not None:
+        ping_text = ping_role.mention
+    else:
+        _default_ping = guild.get_role(GIVEAWAY_PING_ROLE_ID)
+        ping_text = _default_ping.mention if _default_ping else f"<@&{GIVEAWAY_PING_ROLE_ID}>"
+    try:
+        msg = await channel.send(
+            content=ping_text,
+            embed=_gw_embed(row, n_entries=0),
+            view=GiveawayEnterView(),
+            allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
+        )
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        db.execute("DELETE FROM native_giveaways WHERE id=?", (gid,))
+        db.commit()
+        return False, f"I couldn't post the giveaway in {channel.mention}: {exc}"
+    db.execute("UPDATE native_giveaways SET message_id=? WHERE id=?", (msg.id, gid))
+    db.commit()
+    try:
+        await send_mod_log(guild, f"🎁 **Giveaway started** (#{gid})\nPrize: {prize}\nWinners: {winners}\n"
+                                  f"Ends: <t:{int(ends_at)}:f>\nBy: {creator} (`{creator.id}`)\n{msg.jump_url}")
+    except Exception:
+        pass
+    note = ""
+    if coin_amount:
+        note = f"\n💰 The prize reads as **{coin_amount:,} Galaxy Coins**, so winners get paid automatically."
+    return True, (msg, gid, note)
+
+
+def _gw_resolve(guild_id, text):
+    """Accepts the giveaway ID, the message ID, or a message link."""
+    text = (text or "").strip()
+    nums = re.findall(r"\d+", text)
+    if not nums:
+        return None
+    n = int(nums[-1])
+    row = _gw_by_message(n) if len(str(n)) >= 15 else _gw_get(n)
+    if row is None and len(str(n)) < 15:
+        row = _gw_by_message(n)
+    if row is None or row["guild_id"] != guild_id:
+        return None
+    return row
+
+
+async def _gw_cancel(gid):
+    cur = db.execute("UPDATE native_giveaways SET status='cancelled' WHERE id=? AND status='active'", (int(gid),))
+    db.commit()
+    if cur.rowcount != 1:
+        return False
+    row = _gw_get(gid)
+    msg, _ch = await _gw_fetch_message(row)
+    if msg:
+        try:
+            await msg.edit(content=None, embed=_gw_embed(row, state="cancelled"), view=GiveawayEnterView(disabled=True))
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+    return True
+
+
+async def gw_scheduler():
+    await bot.wait_until_ready()
+    while True:
+        try:
+            due = db.execute("SELECT id FROM native_giveaways WHERE status='active' AND ends_at<=?",
+                             (time.time(),)).fetchall()
+            for (gid,) in due:
+                try:
+                    await gw_finish(gid)
+                except Exception:
+                    logger.exception("Giveaway %s failed to finish", gid)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Giveaway scheduler pass failed")
+        await asyncio.sleep(5)
+
+
+async def _gw_on_ready():
+    if not getattr(bot, "_gw_view_added", False):
+        bot.add_view(GiveawayEnterView())   # keeps the Enter button working after restarts
+        bot._gw_view_added = True
+    task = getattr(bot, "gw_task", None)
+    if task is None or task.done():
+        bot.gw_task = asyncio.create_task(gw_scheduler())
+
+
+bot.add_listener(_gw_on_ready, "on_ready")
+
+
+# ------------------------------ slash commands ------------------------------
+giveaway_group = discord.app_commands.Group(name="giveaway", description="Create and manage giveaways", guild_only=True)
+
+
+async def _gw_slash_guard(interaction):
+    if not _gw_can_manage(interaction.user):
+        await interaction.response.send_message("You don't have permission to manage giveaways.", ephemeral=True)
+        return False
+    return True
+
+
+@giveaway_group.command(name="create", description="Start a giveaway")
+@discord.app_commands.describe(
+    duration="How long it lasts: 30m, 2h, 1d, 1d 12h ...",
+    winners="How many winners (1-50)",
+    prize="The prize. Coin prizes like '5000 galaxy coins' are paid out automatically",
+    channel="Where to post it (default: this channel)",
+    host="Who is hosting (default: you)",
+    description="Extra text shown on the giveaway",
+    required_role="Members must have this role to enter",
+    bypass_role="Members with this role skip all requirements",
+    winner_role="Role handed to the winners",
+    extra_entries="Bonus entries, e.g. @VIP:3, @Booster:5 (total entries for that role)",
+    require_boost="Only server boosters can enter",
+    min_server_days="Must have been in the server this many days",
+    min_account_days="Discord account must be this many days old",
+    ping_role="Role to ping when it starts (default: the giveaway ping role)",
+    dm_winners="DM the winners (default yes)",
+    image="Image link shown at the bottom of the giveaway",
+    thumbnail="Image link shown in the top corner",
+    color="Embed color as hex, e.g. #8A63FF",
+    end_color="Embed color once it ends, as hex",
+)
+async def giveaway_create_slash(
+    interaction: discord.Interaction,
+    duration: str,
+    winners: discord.app_commands.Range[int, 1, 50],
+    prize: str,
+    channel: discord.TextChannel = None,
+    host: discord.Member = None,
+    description: str = None,
+    required_role: discord.Role = None,
+    bypass_role: discord.Role = None,
+    winner_role: discord.Role = None,
+    extra_entries: str = None,
+    require_boost: bool = False,
+    min_server_days: discord.app_commands.Range[int, 0, 3650] = 0,
+    min_account_days: discord.app_commands.Range[int, 0, 3650] = 0,
+    ping_role: discord.Role = None,
+    dm_winners: bool = True,
+    image: str = None,
+    thumbnail: str = None,
+    color: str = None,
+    end_color: str = None,
+):
+    if not await _gw_slash_guard(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    target = channel or interaction.channel
+    if not isinstance(target, (discord.TextChannel, discord.Thread)):
+        return await interaction.followup.send("Pick a normal text channel for the giveaway.", ephemeral=True)
+    ok, result = await gw_create(
+        interaction.guild, interaction.user, target, duration=duration, winners=winners, prize=prize,
+        host=host, description=description, required_role=required_role, bypass_role=bypass_role,
+        winner_role=winner_role, extra_entries=extra_entries, require_boost=require_boost,
+        min_server_days=min_server_days, min_account_days=min_account_days, ping_role=ping_role,
+        dm_winners=dm_winners, image=image, thumbnail=thumbnail, color=color, end_color=end_color,
+    )
+    if not ok:
+        return await interaction.followup.send("❌ " + result, ephemeral=True)
+    msg, gid, note = result
+    await interaction.followup.send(f"✅ Giveaway **#{gid}** started in {target.mention}: {msg.jump_url}{note}",
+                                    ephemeral=True)
+
+
+async def _gw_autocomplete(interaction: discord.Interaction, current: str, statuses):
+    marks = ",".join("?" for _ in statuses)
+    rows = db.execute(
+        f"SELECT id, prize, status FROM native_giveaways WHERE guild_id=? AND status IN ({marks}) "
+        "ORDER BY id DESC LIMIT 25", (interaction.guild_id, *statuses)).fetchall()
+    current = (current or "").lower()
+    out = []
+    for gid, prize, status in rows:
+        label = f"#{gid} · {prize} ({status})"[:100]
+        if current and current not in label.lower():
+            continue
+        out.append(discord.app_commands.Choice(name=label, value=str(gid)))
+    return out[:25]
+
+
+@giveaway_group.command(name="end", description="End a giveaway right now and pick the winners")
+@discord.app_commands.describe(giveaway="The giveaway (pick from the list, or paste its ID / message link)")
+async def giveaway_end_slash(interaction: discord.Interaction, giveaway: str):
+    if not await _gw_slash_guard(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    row = _gw_resolve(interaction.guild_id, giveaway)
+    if row is None:
+        return await interaction.followup.send("I can't find that giveaway.", ephemeral=True)
+    if row["status"] != "active":
+        return await interaction.followup.send(f"Giveaway #{row['id']} is already {row['status']}.", ephemeral=True)
+    winners = await gw_finish(row["id"])
+    await interaction.followup.send(f"✅ Ended giveaway **#{row['id']}**. Winners: "
+                                    + (", ".join(f"<@{u}>" for u in winners) if winners else "none (no valid entries)"),
+                                    ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+@giveaway_end_slash.autocomplete("giveaway")
+async def _giveaway_end_ac(interaction: discord.Interaction, current: str):
+    return await _gw_autocomplete(interaction, current, ("active",))
+
+
+@giveaway_group.command(name="reroll", description="Pick new winner(s) for a giveaway that already ended")
+@discord.app_commands.describe(giveaway="The ended giveaway", count="How many new winners (default: the original number)")
+async def giveaway_reroll_slash(interaction: discord.Interaction, giveaway: str,
+                                count: discord.app_commands.Range[int, 1, 50] = None):
+    if not await _gw_slash_guard(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    row = _gw_resolve(interaction.guild_id, giveaway)
+    if row is None:
+        return await interaction.followup.send("I can't find that giveaway.", ephemeral=True)
+    if row["status"] != "ended":
+        return await interaction.followup.send("Only giveaways that have ended can be rerolled.", ephemeral=True)
+    winners = await gw_finish(row["id"], reroll=True, count=count)
+    if not winners:
+        return await interaction.followup.send("There is nobody left to pick (everyone eligible already won).", ephemeral=True)
+    await interaction.followup.send("✅ Rerolled: " + ", ".join(f"<@{u}>" for u in winners), ephemeral=True,
+                                    allowed_mentions=discord.AllowedMentions.none())
+
+
+@giveaway_reroll_slash.autocomplete("giveaway")
+async def _giveaway_reroll_ac(interaction: discord.Interaction, current: str):
+    return await _gw_autocomplete(interaction, current, ("ended",))
+
+
+@giveaway_group.command(name="cancel", description="Cancel a running giveaway without picking winners")
+@discord.app_commands.describe(giveaway="The running giveaway")
+async def giveaway_cancel_slash(interaction: discord.Interaction, giveaway: str):
+    if not await _gw_slash_guard(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    row = _gw_resolve(interaction.guild_id, giveaway)
+    if row is None:
+        return await interaction.followup.send("I can't find that giveaway.", ephemeral=True)
+    if not await _gw_cancel(row["id"]):
+        return await interaction.followup.send(f"Giveaway #{row['id']} isn't running.", ephemeral=True)
+    await interaction.followup.send(f"🚫 Cancelled giveaway **#{row['id']}**.", ephemeral=True)
+
+
+@giveaway_cancel_slash.autocomplete("giveaway")
+async def _giveaway_cancel_ac(interaction: discord.Interaction, current: str):
+    return await _gw_autocomplete(interaction, current, ("active",))
+
+
+@giveaway_group.command(name="list", description="Show the running giveaways")
+async def giveaway_list_slash(interaction: discord.Interaction):
+    rows = db.execute(
+        f"SELECT {_GW_COLS} FROM native_giveaways WHERE guild_id=? AND status='active' ORDER BY ends_at LIMIT 15",
+        (interaction.guild_id,)).fetchall()
+    if not rows:
+        return await interaction.response.send_message("No giveaways are running right now.", ephemeral=True)
+    lines = []
+    for raw in rows:
+        r = _gw_row(raw)
+        link = f"https://discord.com/channels/{r['guild_id']}/{r['channel_id']}/{r['message_id']}"
+        lines.append(f"**#{r['id']}** [{r['prize'][:60]}]({link}) · {r['winners']} winner(s) · ends <t:{int(r['ends_at'])}:R> "
+                     f"· {_gw_entry_count(r['id'])[0]} entries")
+    await interaction.response.send_message(
+        embed=build_galaxy_embed("\n".join(lines), title="GALAXY  /  RUNNING GIVEAWAYS", color=GALAXY_COLOR,
+                                 footer="GALAXY  ·  GIVEAWAY"), ephemeral=True)
+
+
+bot.tree.add_command(giveaway_group)
+
+
+# ------------------------------ prefix versions ------------------------------
+@bot.command(name="gcreate", aliases=["gstart", "gw"])
+@commands.guild_only()
+@require_staff_rank(GIVEAWAY_MIN_RANK)
+async def gcreate_prefix(ctx, duration: str = None, winners: str = None, *, prize: str = None):
+    """+gcreate <duration> <winners> <prize>   e.g.  +gcreate 1h 2 5000 galaxy coins"""
+    usage = f"Use: `{PREFIX}gcreate <duration> <winners> <prize>`  e.g. `{PREFIX}gcreate 1h 2 5000 galaxy coins`\nFor every option use **/giveaway create**."
+    if not duration or not winners or not prize:
+        return await ctx.send(usage)
+    m = re.fullmatch(r"(\d{1,2})w?", winners.strip().lower())
+    if not m:
+        return await ctx.send(usage)
+    ok, result = await gw_create(ctx.guild, ctx.author, ctx.channel, duration=duration, winners=int(m.group(1)), prize=prize)
+    if not ok:
+        return await ctx.send("❌ " + result)
+    msg, gid, note = result
+    try:
+        await ctx.message.add_reaction("✅")
+    except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+        pass
+    if note:
+        await ctx.send(f"Giveaway **#{gid}** started.{note}", delete_after=15)
+
+
+@bot.command(name="gend")
+@commands.guild_only()
+@require_staff_rank(GIVEAWAY_MIN_RANK)
+async def gend_prefix(ctx, *, giveaway: str = None):
+    row = _gw_resolve(ctx.guild.id, giveaway or "")
+    if row is None:
+        return await ctx.send(f"Use: `{PREFIX}gend <giveaway id or message link>`")
+    if row["status"] != "active":
+        return await ctx.send(f"Giveaway #{row['id']} is already {row['status']}.")
+    await gw_finish(row["id"])
+
+
+@bot.command(name="greroll")
+@commands.guild_only()
+@require_staff_rank(GIVEAWAY_MIN_RANK)
+async def greroll_prefix(ctx, giveaway: str = None, count: int = None):
+    row = _gw_resolve(ctx.guild.id, giveaway or "")
+    if row is None:
+        return await ctx.send(f"Use: `{PREFIX}greroll <giveaway id or message link> [winners]`")
+    if row["status"] != "ended":
+        return await ctx.send("Only giveaways that have ended can be rerolled.")
+    winners = await gw_finish(row["id"], reroll=True, count=max(1, min(50, count)) if count else None)
+    if not winners:
+        await ctx.send("There is nobody left to pick (everyone eligible already won).")
+
+
+@bot.command(name="gcancel")
+@commands.guild_only()
+@require_staff_rank(GIVEAWAY_MIN_RANK)
+async def gcancel_prefix(ctx, *, giveaway: str = None):
+    row = _gw_resolve(ctx.guild.id, giveaway or "")
+    if row is None:
+        return await ctx.send(f"Use: `{PREFIX}gcancel <giveaway id or message link>`")
+    if await _gw_cancel(row["id"]):
+        await ctx.send(f"🚫 Cancelled giveaway **#{row['id']}**.")
+    else:
+        await ctx.send(f"Giveaway #{row['id']} isn't running.")
+
+
+@bot.command(name="glist")
+@commands.guild_only()
+@require_staff_rank(GIVEAWAY_MIN_RANK)
+async def glist_prefix(ctx):
+    rows = db.execute(
+        f"SELECT {_GW_COLS} FROM native_giveaways WHERE guild_id=? AND status='active' ORDER BY ends_at LIMIT 15",
+        (ctx.guild.id,)).fetchall()
+    if not rows:
+        return await ctx.send("No giveaways are running right now.")
+    lines = []
+    for raw in rows:
+        r = _gw_row(raw)
+        link = f"https://discord.com/channels/{r['guild_id']}/{r['channel_id']}/{r['message_id']}"
+        lines.append(f"**#{r['id']}** [{r['prize'][:60]}]({link}) · ends <t:{int(r['ends_at'])}:R> · {_gw_entry_count(r['id'])[0]} entries")
+    await ctx.send("\n".join(lines))
 
 
 if not TOKEN:
