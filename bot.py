@@ -277,6 +277,31 @@ def require_founder_or_coowner():
 STAFF_STRIKE_ROLE_IDS = set(PERM_ROLE_IDS[5]) | set(PERM_ROLE_IDS[6])
 
 # ---------------------------------------------------------------------------
+# +strike / +strikes / +removestrike: DRC and above ONLY, by ROLE.
+# Discord "Administrator" permission does NOT count. Anyone else is ignored silently
+# (the global error handler already stays quiet on check failures).
+# Order comes from the ROLE_IDS list: main_founder, founder, co_owner, dev, axelle, drc.
+# To add/remove a role, edit this set.
+# ---------------------------------------------------------------------------
+STRIKE_COMMAND_ROLE_IDS = {
+    ROLE_IDS["main_founder"], ROLE_IDS["founder"], ROLE_IDS["co_owner"],
+    ROLE_IDS["dev"], ROLE_IDS["axelle"], ROLE_IDS["drc"],
+}
+
+
+def require_strike_access():
+    async def predicate(ctx):
+        if ctx.guild is None:
+            return False
+        return (
+            ctx.author.id == ctx.guild.owner_id
+            or ctx.author.id in SPECIAL_USERS
+            or bool(member_role_ids(ctx.author) & STRIKE_COMMAND_ROLE_IDS)
+        )
+    return commands.check(predicate)
+
+
+# ---------------------------------------------------------------------------
 # +riddles / +riddle (starting a round): Assistant Staff Manager and above ONLY.
 # Discord "Administrator" permission, server ownership, and lower staff roles
 # (Head Admin and below) do NOT grant access.
@@ -300,7 +325,10 @@ PROTECTED_PING_USER_IDS = {
     841710745897009212,
     1504581544042434731,
 }
+# Extra role allowed to ping the protected users (in addition to Director+ below).
+PING_BYPASS_EXTRA_ROLE_ID = 1571358776068407486
 PING_BYPASS_ROLE_IDS = {
+    PING_BYPASS_EXTRA_ROLE_ID,
     ROLE_IDS["trial_director"],
     ROLE_IDS["senior_drc"], ROLE_IDS["drc"], ROLE_IDS["axelle"], ROLE_IDS["dev"],
     ROLE_IDS["main_founder"], ROLE_IDS["founder"], ROLE_IDS["co_owner"],
@@ -5846,6 +5874,47 @@ async def sync_staff_strike_roles(guild, member_or_id):
         logger.exception("Could not sync strike roles for member %s in guild %s", user_id, guild.id)
 
 
+async def _strike_role_guard(before, after):
+    """If someone removes a strike role they are still supposed to have, put it back.
+    Roles removed legitimately (strike expired / +removestrike) are not restored because the
+    database already has the lower count by the time the role is taken off."""
+    try:
+        if after.guild is None or after.bot:
+            return
+        before_ids = {r.id for r in before.roles}
+        after_ids = {r.id for r in after.roles}
+        removed = [rid for rid in STAFF_STRIKE_LEVEL_ROLE_IDS if rid in before_ids and rid not in after_ids]
+        if not removed:
+            return
+        count = int(db.execute(
+            "SELECT COUNT(*) FROM staff_strikes WHERE guild_id=? AND user_id=? "
+            f"AND datetime(created_at) > datetime('now', '-{STAFF_STRIKE_EXPIRE_DAYS} days')",
+            (after.guild.id, after.id),
+        ).fetchone()[0] or 0)
+        wanted = {
+            STAFF_STRIKE_ONE_ROLE_ID: count >= 1,
+            STAFF_STRIKE_TWO_ROLE_ID: count >= 2,
+            STAFF_STRIKE_THREE_ROLE_ID: count >= 3,
+        }
+        restore = [after.guild.get_role(rid) for rid in removed if wanted.get(rid)]
+        restore = [r for r in restore if r is not None]
+        if not restore:
+            return
+        await after.add_roles(*restore, reason="Strike role removed while strike is still active - restored")
+        asyncio.create_task(send_mod_log(
+            after.guild,
+            f"🛡️ **Strike role restored**\nMember: {after} (`{after.id}`)\n"
+            f"Roles: {', '.join(r.name for r in restore)}\nA strike role was removed while the strike was still active.",
+        ))
+    except (discord.Forbidden, discord.HTTPException):
+        logger.warning("Could not restore strike role for %s", getattr(after, "id", "?"))
+    except Exception:
+        logger.exception("strike role guard failed")
+
+
+bot.add_listener(_strike_role_guard, "on_member_update")
+
+
 @bot.command()
 @require_perm1()
 async def perms(ctx):
@@ -6015,7 +6084,7 @@ async def clearwarns(ctx, member: FlexibleMember):
 
 @bot.command(name="strike")
 @commands.guild_only()
-@require_staff_strike_access()
+@require_strike_access()  # DRC and above only; Administrator permission is ignored
 async def staff_strike(ctx, member: FlexibleMember, *, reason="No reason provided"):
     """Issue a staff strike and send a compact branded audit panel."""
     db.execute(
@@ -6092,7 +6161,7 @@ async def staff_strike(ctx, member: FlexibleMember, *, reason="No reason provide
 
 @bot.command(name="strikes", aliases=["staffstrikes"])
 @commands.guild_only()
-@require_staff_strike_access()
+@require_strike_access()  # DRC and above only; Administrator permission is ignored
 async def staff_strikes(ctx, member: FlexibleMember):
     db.execute(
         f"DELETE FROM staff_strikes WHERE datetime(created_at) <= datetime('now', '-{STAFF_STRIKE_EXPIRE_DAYS} days')"
@@ -6138,7 +6207,7 @@ async def staff_strikes(ctx, member: FlexibleMember):
 
 @bot.command(name="removestrike", aliases=["unstrike", "delstrike"])
 @commands.guild_only()
-@require_staff_strike_access()  # Assistant Staff Manager+ (perm 5) and up
+@require_strike_access()  # DRC and above only; Administrator permission is ignored
 async def remove_staff_strike(ctx, identifier: str = None, *, reason="No reason provided"):
     """Remove a staff strike.
     Works with:
@@ -9502,15 +9571,98 @@ async def choose(ctx, *, options: str = None):
 # ---------------------------------------------------------------------------
 # +afk  (uses its own on_message listener, so your existing on_message is untouched)
 # ---------------------------------------------------------------------------
-afk_users = {}  # (guild_id, user_id) -> (reason, since_timestamp)
+AFK_TAG = "[afk]"
+afk_users = {}  # (guild_id, user_id) -> dict(reason, since, original_nick, afk_nick)
+
+db.execute("""CREATE TABLE IF NOT EXISTS afk_state (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    reason TEXT,
+    since REAL,
+    original_nick TEXT,
+    afk_nick TEXT,
+    PRIMARY KEY (guild_id, user_id)
+)""")
+db.commit()
+try:
+    for _g, _u, _r, _s, _o, _a in db.execute(
+        "SELECT guild_id, user_id, reason, since, original_nick, afk_nick FROM afk_state"
+    ).fetchall():
+        afk_users[(int(_g), int(_u))] = {"reason": _r or "AFK", "since": float(_s or time.time()),
+                                         "original_nick": _o, "afk_nick": _a}
+except Exception:
+    logger.exception("Could not load AFK state")
+
+
+def build_afk_nick(current_name):
+    """'[afk] name', trimmed to Discord's 32-character nickname limit."""
+    prefix = f"{AFK_TAG} "
+    base = (current_name or "").strip()
+    if base.lower().startswith(prefix.lower()):
+        return base
+    room = 32 - len(prefix)
+    if len(base) > room:
+        base = base[: room - 1].rstrip() + "…"
+    return prefix + base
+
+
+def _afk_save(guild_id, user_id, entry):
+    try:
+        db.execute(
+            "INSERT OR REPLACE INTO afk_state(guild_id,user_id,reason,since,original_nick,afk_nick) VALUES(?,?,?,?,?,?)",
+            (guild_id, user_id, entry["reason"], entry["since"], entry["original_nick"], entry["afk_nick"]),
+        )
+        db.commit()
+    except Exception:
+        logger.exception("AFK save failed")
+
+
+def _afk_forget(guild_id, user_id):
+    try:
+        db.execute("DELETE FROM afk_state WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+        db.commit()
+    except Exception:
+        logger.exception("AFK delete failed")
 
 
 @bot.command(name="afk")
 @commands.guild_only()
 async def afk_cmd(ctx, *, reason: str = "AFK"):
     reason = discord.utils.escape_mentions(reason.strip() or "AFK")[:150]
-    afk_users[(ctx.guild.id, ctx.author.id)] = (reason, time.time())
-    await ctx.send(f"💤 {ctx.author.mention} is now AFK: {reason}")
+    key = (ctx.guild.id, ctx.author.id)
+    entry = afk_users.get(key)
+    note = ""
+    if entry:  # already AFK: just update the reason, keep the saved original name
+        entry["reason"] = reason
+    else:
+        entry = {"reason": reason, "since": time.time(), "original_nick": ctx.author.nick, "afk_nick": None}
+        new_nick = build_afk_nick(ctx.author.display_name)
+        try:
+            await ctx.author.edit(nick=new_nick, reason="AFK")
+            entry["afk_nick"] = new_nick
+        except (discord.Forbidden, discord.HTTPException):
+            why = nick_edit_blocker(ctx.guild, ctx.author)
+            note = f"\n*(I couldn't change your nickname: {why or 'check my Manage Nicknames permission and role order'}.)*"
+        afk_users[key] = entry
+    _afk_save(ctx.guild.id, ctx.author.id, entry)
+    await ctx.send(f"💤 {ctx.author.mention} is now AFK: {reason}{note}")
+
+
+async def _afk_restore_nick(member, entry):
+    """Put the member's name back after they return from AFK."""
+    if not entry.get("afk_nick"):
+        return
+    current = member.nick
+    new_nick, should_edit = None, False
+    if current == entry["afk_nick"]:
+        new_nick, should_edit = entry.get("original_nick"), True
+    elif current and current.lower().startswith(f"{AFK_TAG} ".lower()):
+        new_nick, should_edit = (current[len(AFK_TAG):].strip() or None), True
+    if should_edit:
+        try:
+            await member.edit(nick=new_nick, reason="Returned from AFK")
+        except (discord.Forbidden, discord.HTTPException):
+            pass
 
 
 async def _afk_listener(message):
@@ -9518,12 +9670,14 @@ async def _afk_listener(message):
         return
     key = (message.guild.id, message.author.id)
     if key in afk_users and not message.content.lower().startswith(f"{PREFIX}afk"):
-        _, since = afk_users.pop(key)
+        entry = afk_users.pop(key)
+        _afk_forget(*key)
+        await _afk_restore_nick(message.author, entry)
         try:
             await send_panel(
                 message.channel,
                 f"👋 Welcome back {message.author.mention}. I removed your AFK "
-                f"(gone for {fmt_remaining(time.time() - since)}).",
+                f"(gone for {fmt_remaining(time.time() - entry['since'])}).",
                 title="GALAXY  /  AFK", delete_after=10,
             )
         except (discord.Forbidden, discord.HTTPException):
@@ -9533,8 +9687,8 @@ async def _afk_listener(message):
         entry = afk_users.get((message.guild.id, user.id))
         if entry and user.id not in seen and user.id != message.author.id:
             seen.add(user.id)
-            notices.append(f"**{discord.utils.escape_markdown(user.display_name)}** is AFK: {entry[0]} "
-                           f"(since {fmt_remaining(time.time() - entry[1])} ago)")
+            notices.append(f"**{discord.utils.escape_markdown(user.display_name)}** is AFK: {entry['reason']} "
+                           f"(since {fmt_remaining(time.time() - entry['since'])} ago)")
     if notices:
         try:
             await send_panel(message.channel, "\n".join(notices[:5]), title="GALAXY  /  AFK", delete_after=15)
@@ -11460,6 +11614,22 @@ def parse_loa_duration_exact(text):
     return seconds
 
 
+def nick_edit_blocker(guild, member):
+    """Why the bot can't rename this member (None if it should be able to).
+    Discord itself forbids bots from renaming the server owner or anyone whose highest role is
+    equal to or above the bot's highest role. No code can get around that."""
+    me = guild.me
+    if me is None:
+        return None
+    if member.id == guild.owner_id:
+        return "Discord never lets a bot rename the server owner"
+    if not me.guild_permissions.manage_nicknames and not me.guild_permissions.administrator:
+        return "I'm missing the Manage Nicknames permission"
+    if member.top_role >= me.top_role:
+        return f"their highest role ({member.top_role.name}) is above mine - drag my bot role higher in Server Settings > Roles"
+    return None
+
+
 def build_loa_nick(current_name):
     """Current name + ' [LOA]', trimmed so it fits Discord's 32-character nickname limit."""
     suffix = f" {LOA_TAG}"
@@ -11610,11 +11780,12 @@ async def start_loa(guild, member, seconds, reason, notes=None):
     original_nick = member.nick
     new_nick = build_loa_nick(member.display_name)
     nick_changed = False
+    nick_block = None
     try:
         await member.edit(nick=new_nick, reason="Leave of absence")
         nick_changed = True
     except (discord.Forbidden, discord.HTTPException):
-        pass
+        nick_block = nick_edit_blocker(guild, member) or "check my Manage Nicknames permission and role order"
     await _loa_role(guild, member, True)
 
     now = time.time()
@@ -11629,7 +11800,7 @@ async def start_loa(guild, member, seconds, reason, notes=None):
     db.commit()
 
     rec = get_loa(guild.id, member.id)
-    nick_text = f"`{new_nick}`" if nick_changed else "Couldn't change it (my role must be above theirs, and I can't edit the server owner)."
+    nick_text = f"`{new_nick}`" if nick_changed else f"Couldn't change it ({nick_block})."
     msg = await _post_loa_report(guild, build_loa_report_embed(member, rec, nick_text=nick_text), LoaReportView())
     if msg is not None:
         db.execute(
@@ -11645,7 +11816,7 @@ async def start_loa(guild, member, seconds, reason, notes=None):
             + (f"**Returning:** {discord.utils.format_dt(discord.utils.utcnow() + timedelta(seconds=seconds), style='F')} "
                f"({discord.utils.format_dt(discord.utils.utcnow() + timedelta(seconds=seconds), style='R')})\n"
                if seconds else f"**Returning:** when you use `{PREFIX}loaend`\n")
-            + f"**Nickname:** {'tagged with ' + LOA_TAG if nick_changed else 'unchanged (permissions)'}\n"
+            + f"**Nickname:** {'tagged with ' + LOA_TAG if nick_changed else 'unchanged (' + str(nick_block) + ')'}\n"
             + ("**Report:** sent to the LOA channel. Use its buttons to extend or end your LOA."
                if msg is not None else "⚠️ I couldn't post in the LOA channel. Check my access to it.")
         ),
@@ -12447,6 +12618,9 @@ async def stafflist_cmd(ctx):
     by_level = {level: [] for level in STAFF_LEVEL_LABELS}
     for m in ctx.guild.members:
         if m.bot:
+            continue
+        # No staff role = not on the list, even if they still hold a leftover rank role.
+        if not any(r.id == STAFF_TEAM_ROLE_ID for r in m.roles):
             continue
         rank = max((ROLE_RANK.get(r.id, 0) for r in m.roles), default=0)
         if rank:
@@ -15800,6 +15974,22 @@ def tts_limit_repeats(text, max_rep):
     return "".join(out)
 
 
+_TTS_SLANG = {
+    "lol": "L O L", "lmao": "L M A O", "lmfao": "L M F A O", "omg": "oh my god", "brb": "be right back",
+    "idk": "I don't know", "idc": "I don't care", "ty": "thank you", "thx": "thanks", "np": "no problem",
+    "ngl": "not gonna lie", "tbh": "to be honest", "imo": "in my opinion", "rn": "right now",
+    "wyd": "what are you doing", "ig": "I guess", "smh": "shaking my head", "nvm": "never mind",
+    "pls": "please", "plz": "please", "u": "you", "ur": "your", "gg": "good game", "wtf": "what the",
+    "afk": "away from keyboard", "dm": "D M", "dms": "D Ms", "gn": "good night", "gm": "good morning",
+    "bc": "because", "cuz": "because", "tho": "though", "ik": "I know", "ily": "I love you",
+}
+_TTS_SLANG_RE = re.compile(r"(?<![\w'])(" + "|".join(sorted(map(re.escape, _TTS_SLANG), key=len, reverse=True)) + r")(?![\w'])", re.I)
+
+
+def _tts_expand_slang(text):
+    return _TTS_SLANG_RE.sub(lambda m: _TTS_SLANG[m.group(1).lower()], text)
+
+
 def tts_clean_text(text, settings=None):
     settings = settings or TTS_DEFAULTS
     if not text:
@@ -15820,8 +16010,10 @@ def tts_clean_text(text, settings=None):
             text,
         )
     text = re.sub(r"[*_~`|>#]+", " ", text)
+    text = re.sub(r"([!?.,])\1{1,}", r"\1", text)  # "!!!!" / "????" -> one
     text = re.sub(r"\s+", " ", text).strip()
     text = tts_limit_repeats(text, settings.get("max_repeated", 3))
+    text = _tts_expand_slang(text)
     try:
         limit = int(settings.get("msg_length") or TTS_MAX_CHARS)
     except Exception:
@@ -15830,41 +16022,44 @@ def tts_clean_text(text, settings=None):
 
 
 _tts_engine_info = {"engine": None, "gtts_error": None}
-_tts_gtts_skip_until = 0.0  # after a gTTS failure, go straight to edge-tts for a while
+_tts_gtts_skip_until = 0.0  # only set after EVERY gTTS retry failed; kept short so Google comes back fast
 
 
 async def _tts_synthesize(text, path, settings):
-    """Write MP3 to path. Prefer gTTS (the classic Google voice; the selected language is
-    used as an ACCENT on the same English text). Fall back to edge-tts."""
+    """Write MP3 to path using the Google voice (gTTS). It retries a few times before giving up,
+    and edge-tts is only an emergency fallback so a Google hiccup never leaves the channel silent."""
     import importlib.util
     voice = settings.get("voice") or "en-US-JennyNeural"
     errors = []
     global _tts_gtts_skip_until
-    if importlib.util.find_spec("gtts") is not None and time.time() < _tts_gtts_skip_until:
-        errors.append("gTTS skipped (failed recently)")
-    elif importlib.util.find_spec("gtts") is not None:
-        try:
-            def _gtts():
-                from gtts import gTTS
-                gTTS(
-                    text=text,
-                    lang=settings.get("language", "en"),
-                    tld=settings.get("tld", "us"),
-                    slow=False,
-                    timeout=6,
-                ).save(path)
-            await asyncio.wait_for(asyncio.to_thread(_gtts), timeout=8)
-            if os.path.isfile(path) and os.path.getsize(path) > 64:
-                _tts_engine_info.update(engine="gTTS", gtts_error=None)
-                return "gTTS"
-            errors.append("gTTS wrote empty file")
-        except Exception as e:
-            logger.exception("gTTS failed")
-            errors.append(f"gTTS: {type(e).__name__}: {e}")
-            _tts_engine_info["gtts_error"] = f"{type(e).__name__}: {str(e)[:120]}"
-            _tts_gtts_skip_until = time.time() + 120
+    has_gtts = importlib.util.find_spec("gtts") is not None
+    if has_gtts and time.time() >= _tts_gtts_skip_until:
+        def _gtts():
+            from gtts import gTTS
+            gTTS(
+                text=text,
+                lang=settings.get("language", "en"),
+                tld=settings.get("tld", "us"),
+                slow=False,
+                timeout=10,
+            ).save(path)
+        for attempt in (1, 2, 3):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(_gtts), timeout=12)
+                if os.path.isfile(path) and os.path.getsize(path) > 64:
+                    _tts_engine_info.update(engine="Google (gTTS)", gtts_error=None)
+                    return "gTTS"
+                errors.append(f"gTTS try {attempt}: empty file")
+            except Exception as e:
+                logger.warning("gTTS attempt %s failed: %s: %s", attempt, type(e).__name__, e)
+                errors.append(f"gTTS try {attempt}: {type(e).__name__}: {e}")
+                _tts_engine_info["gtts_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            await asyncio.sleep(0.4 * attempt)
+        _tts_gtts_skip_until = time.time() + 15
+    elif has_gtts:
+        errors.append("gTTS skipped (failed a moment ago)")
     else:
-        errors.append("gTTS not installed")
+        errors.append("gTTS not installed (add `gTTS` to your packages to get the Google voice)")
     if importlib.util.find_spec("edge_tts") is not None:
         try:
             import edge_tts
@@ -15894,7 +16089,8 @@ async def _tts_decode_pcm(path):
         raise RuntimeError("ffmpeg not found. Add the imageio-ffmpeg package on the host.")
     proc = await asyncio.create_subprocess_exec(
         exe, "-nostdin", "-loglevel", "error", "-i", path,
-        "-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
+        "-vn", "-af", "atempo=1.12,silenceremove=start_periods=1:start_threshold=-50dB",
+        "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
