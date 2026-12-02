@@ -15941,7 +15941,7 @@ TTS_DEFAULTS = {
     "require_voice": False,
     "text_channel_id": None,
     "max_repeated": 3,
-    "autojoin": True,  # join a voice channel on its own when a member joins it
+    "autojoin": False,  # OFF on every restart; turn on with /set autojoin
 }
 # Map short codes -> (edge voice used only as backup, gTTS lang, gTTS tld, label)
 # Every entry below speaks with the GOOGLE GIRL voice (gTTS / Google Translate). The tld picks the
@@ -16057,7 +16057,7 @@ async def _tts_announce(channel, text):
         me = channel.guild.me
         if me is not None and not channel.permissions_for(me).send_messages:
             return
-        await channel.send(f"🔊 {text}", delete_after=60)
+        await channel.send(f"🔊 {text}")
     except Exception:
         pass
 
@@ -16402,8 +16402,8 @@ _tts_gtts_skip_until = 0.0  # only set after EVERY gTTS retry failed; kept short
 #   3. Each piece is decoded on its own, trimmed of dead air, and joined with a tiny natural pause,
 #      so it sounds like one smooth sentence instead of choppy clips.
 #   4. If Google ever fails, a female edge-tts voice covers so the channel is never silent.
-TTS_GOOGLE_CHUNK_CHARS = 110
-TTS_GOOGLE_PARALLEL = 4
+TTS_GOOGLE_CHUNK_CHARS = 80
+TTS_GOOGLE_PARALLEL = 6
 TTS_GOOGLE_TEMPO = 1.10    # Google's voice is slow by default; 1.10 is quicker but still clear
 TTS_EDGE_TEMPO = 1.0       # edge voices are already brisk
 TTS_CACHE_MAX = 300        # remembered Google pieces (name announcements and repeated phrases are instant)
@@ -16492,7 +16492,7 @@ def _tts_gtts_fetch_sync(piece, lang, tld):
         slow=False,
         lang_check=False,
         tokenizer_func=lambda t: [t],   # one request per piece (gTTS would otherwise split again)
-        timeout=10,
+        timeout=6,
     ).write_to_fp(buf)
     return buf.getvalue()
 
@@ -16516,7 +16516,7 @@ async def _tts_google_pieces(text, settings):
             for attempt in (1, 2, 3):
                 try:
                     data = await asyncio.wait_for(
-                        asyncio.to_thread(_tts_gtts_fetch_sync, piece, lang, tld), timeout=12
+                        asyncio.to_thread(_tts_gtts_fetch_sync, piece, lang, tld), timeout=7
                     )
                     if data and len(data) > 64:
                         _tts_cache_put(key, data)
@@ -16525,7 +16525,7 @@ async def _tts_google_pieces(text, settings):
                 except Exception as e:
                     last = e
                     logger.warning("Google TTS attempt %s failed: %s: %s", attempt, type(e).__name__, e)
-                await asyncio.sleep(0.35 * attempt)
+                await asyncio.sleep(0.1 * attempt)
         raise last or RuntimeError("Google TTS failed")
 
     results = await asyncio.gather(*(one(p) for p in pieces))
@@ -16607,13 +16607,25 @@ _tts_joining = set()  # guild_ids currently inside tts_join (rejoin loop waits)
 _TTS_FRAME = 3840  # 20ms of 48kHz stereo s16le
 
 
+# Voice polish. Google's voice is boxy/"phone-like" (nearly all its energy sits at 300-1000 Hz), so we
+# cut the rumble and the boxy low-mids and lift the clarity range where consonants live.
+TTS_VOICE_EQ = (
+    "highpass=f=95,"
+    "equalizer=f=140:t=q:w=0.9:g=-2.5,"     # less rumble / thump
+    "equalizer=f=450:t=q:w=1.0:g=-3,"       # less boxy / nasal
+    "equalizer=f=2800:t=q:w=0.9:g=4,"       # clearer words
+    "equalizer=f=4800:t=q:w=1.0:g=4.5,"     # crisp s / t / k sounds
+    "treble=g=3:f=7000"                     # a little air
+)
+
+
 async def _tts_decode_pcm(data, tempo=1.0):
     """Decode mp3 bytes to raw s16le / 48kHz / stereo PCM in memory, with silence trimmed off both ends."""
     exe = tts_ffmpeg_path()
     if not exe:
         raise RuntimeError("ffmpeg not found. Add the imageio-ffmpeg package on the host.")
     trim = "silenceremove=start_periods=1:start_threshold=-48dB:detection=peak"
-    chain = f"atempo={tempo:.3f},{trim},areverse,{trim},areverse"
+    chain = f"atempo={tempo:.3f},{TTS_VOICE_EQ},{trim},areverse,{trim},areverse"
     proc = await asyncio.create_subprocess_exec(
         exe, "-nostdin", "-loglevel", "error", "-i", "pipe:0",
         "-vn", "-af", chain,
@@ -16648,8 +16660,11 @@ def _tts_pcm_peak(pcm):
     return max(max(arr), -min(arr))
 
 
-def _tts_normalize_pcm(pcm):
-    """Scale the clip so its loudest sample sits near full volume (gain capped)."""
+def _tts_normalize_pcm(pcm, target_rms=0.20, ceiling=0.85, knee=0.50, max_gain=12.0):
+    """Level the clip to a steady speech loudness, then round off the peaks with a soft limiter.
+    (The old version stretched every clip until its single loudest sample hit 85% and let the rest
+    flat-top, which is what made the voice crackle/clip.)"""
+    import math
     from array import array
     import sys
     usable = len(pcm) - (len(pcm) % 2)
@@ -16659,21 +16674,34 @@ def _tts_normalize_pcm(pcm):
         arr.byteswap()
     if not arr:
         return pcm
-    peak = max(max(arr), -min(arr))
-    if peak <= 0:
+    gate = 0.01 * 32767              # only measure the speech, not the gaps
+    total, count = 0.0, 0
+    for x in arr[::3]:
+        if x > gate or x < -gate:
+            total += x * x
+            count += 1
+    if count == 0:
         return pcm
-    gain = min((0.85 * 32767) / peak, 4.0)
-    if abs(gain - 1.0) > 0.05:
-        arr = array("h", (max(-32768, min(32767, int(x * gain))) for x in arr))
+    rms = math.sqrt(total / count) / 32767.0
+    gain = max(0.25, min(max_gain, target_rms / rms))
+    span = ceiling - knee
+    tanh = math.tanh
+    out = array("h", bytes(len(arr) * 2))
+    for i, x in enumerate(arr):
+        v = x * gain / 32767.0
+        a = -v if v < 0 else v
+        if a > knee:
+            a = knee + span * tanh((a - knee) / span)
+        out[i] = int((-a if v < 0 else a) * 32767)
     if sys.byteorder == "big":
-        arr.byteswap()
-    return arr.tobytes()
+        out.byteswap()
+    return out.tobytes()
 
 
 def _tts_pad_pcm(pcm):
     """Add silence at both ends so Discord never clips the first/last syllable."""
-    lead = b"\x00" * (_TTS_FRAME * 5)    # ~100ms
-    tail = b"\x00" * (_TTS_FRAME * 6)    # ~120ms
+    lead = b"\x00" * (_TTS_FRAME * 1)    # ~20ms (speech starts almost instantly)
+    tail = b"\x00" * (_TTS_FRAME * 3)    # ~60ms
     body = pcm[: len(pcm) - (len(pcm) % _TTS_FRAME)]
     rest = pcm[len(body):]
     if rest:
@@ -17730,7 +17758,7 @@ async def _tts_autojoin_check(member, before, after):
             return  # mute/deafen/etc, not a join
         guild = member.guild
         settings = tts_get_settings(guild.id)
-        if not settings.get("autojoin", True):
+        if not settings.get("autojoin", False):
             return
         if guild.id in _tts_manual_leave or guild.id in _tts_joining or guild.id in _tts_self_reconnect:
             return
@@ -17866,9 +17894,8 @@ bot.add_listener(_tts_on_ready_restore, "on_ready")
 #  * If the prize reads like Galaxy Coins ("5000 galaxy coins", "10k coins") the winners are PAID
 #    AUTOMATICALLY when it ends (and on reroll, the new winners are paid).
 #  * extra_entries format:  @VIP:3, @Booster:5   (the member gets that many entries in total)
-#  * Who can use it: Perm GIVEAWAY_MIN_RANK+, server owner, Discord admins and special users.
+#  * Who can use it: staff roles + role GIVEAWAY_EXTRA_ROLE_ID (plus the server owner / special users).
 # #############################################################################
-GIVEAWAY_MIN_RANK = 4                 # change this number to open/close the commands to more staff
 GW_BUTTON_ID = "galaxy_gw:enter"
 GW_MIN_SECONDS = 10
 GW_MAX_SECONDS = 90 * 86400
@@ -17934,15 +17961,26 @@ def _gw_entry_count(gid):
     return int(row[0]), int(row[1])
 
 
+GIVEAWAY_EXTRA_ROLE_ID = 1549923830972162099   # this role may also run the giveaway commands
+
+
 def _gw_can_manage(member):
+    """Staff roles (any rank on the staff ladder) and the giveaway role. Nobody else."""
     if member is None or getattr(member, "guild", None) is None:
         return False
     return (
         member.id in SPECIAL_USERS
         or member.id == member.guild.owner_id
-        or member.guild_permissions.administrator
-        or has_staff_rank(member, GIVEAWAY_MIN_RANK)
+        or has_staff_rank(member, 1)
+        or has_any_role(member, PERM1_ROLE_IDS)
+        or has_any_role(member, {GIVEAWAY_EXTRA_ROLE_ID})
     )
+
+
+def require_giveaway_access():
+    async def predicate(ctx):
+        return ctx.guild is not None and _gw_can_manage(ctx.author)
+    return commands.check(predicate)
 
 
 def _gw_parse_duration(text):
@@ -18645,7 +18683,7 @@ bot.tree.add_command(giveaway_group)
 # ------------------------------ prefix versions ------------------------------
 @bot.command(name="gcreate", aliases=["gstart", "gw"])
 @commands.guild_only()
-@require_staff_rank(GIVEAWAY_MIN_RANK)
+@require_giveaway_access()
 async def gcreate_prefix(ctx, duration: str = None, winners: str = None, *, prize: str = None):
     """+gcreate <duration> <winners> <prize>   e.g.  +gcreate 1h 2 5000 galaxy coins"""
     usage = f"Use: `{PREFIX}gcreate <duration> <winners> <prize>`  e.g. `{PREFIX}gcreate 1h 2 5000 galaxy coins`\nFor every option use **/giveaway create**."
@@ -18668,7 +18706,7 @@ async def gcreate_prefix(ctx, duration: str = None, winners: str = None, *, priz
 
 @bot.command(name="gend")
 @commands.guild_only()
-@require_staff_rank(GIVEAWAY_MIN_RANK)
+@require_giveaway_access()
 async def gend_prefix(ctx, *, giveaway: str = None):
     row = _gw_resolve(ctx.guild.id, giveaway or "")
     if row is None:
@@ -18680,7 +18718,7 @@ async def gend_prefix(ctx, *, giveaway: str = None):
 
 @bot.command(name="greroll")
 @commands.guild_only()
-@require_staff_rank(GIVEAWAY_MIN_RANK)
+@require_giveaway_access()
 async def greroll_prefix(ctx, giveaway: str = None, count: int = None):
     row = _gw_resolve(ctx.guild.id, giveaway or "")
     if row is None:
@@ -18694,7 +18732,7 @@ async def greroll_prefix(ctx, giveaway: str = None, count: int = None):
 
 @bot.command(name="gcancel")
 @commands.guild_only()
-@require_staff_rank(GIVEAWAY_MIN_RANK)
+@require_giveaway_access()
 async def gcancel_prefix(ctx, *, giveaway: str = None):
     row = _gw_resolve(ctx.guild.id, giveaway or "")
     if row is None:
@@ -18707,7 +18745,7 @@ async def gcancel_prefix(ctx, *, giveaway: str = None):
 
 @bot.command(name="glist")
 @commands.guild_only()
-@require_staff_rank(GIVEAWAY_MIN_RANK)
+@require_giveaway_access()
 async def glist_prefix(ctx):
     rows = db.execute(
         f"SELECT {_GW_COLS} FROM native_giveaways WHERE guild_id=? AND status='active' ORDER BY ends_at LIMIT 15",
