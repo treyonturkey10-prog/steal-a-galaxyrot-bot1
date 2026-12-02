@@ -332,13 +332,31 @@ PROTECTED_PING_USER_IDS = {
     1504581544042434731,
 }
 # Extra role allowed to ping the protected users (in addition to Director+ below).
-PING_BYPASS_EXTRA_ROLE_ID = 1571358776068407486, 1576668452482195466
-PING_BYPASS_ROLE_IDS = {
-    PING_BYPASS_EXTRA_ROLE_ID,
+# =====================================================================
+# NO-PING BYPASS ROLES  (edit this list whenever you want)
+#   - To ADD a role:    paste a new line:  1234567890123456789,  # name
+#   - To REMOVE a role: delete its line (or put a # at the start of it)
+# Roles listed here can ping the protected users without the message
+# being deleted. Director+ roles are always allowed (see below).
+# Keep the trailing comma after every ID.
+# =====================================================================
+PING_BYPASS_EXTRA_ROLE_IDS = {
+    1571358776068407486,  # (extra role)
+    1576668452482195466,  # marcels friend
+    1576731491554037830,  # helper
+    1577529178402726049,  # retired staff
+    1562589606845620294,  # brawlkas friend
+    1576482448211050596,  # spidermans friend
+    1576508072774598687,  # fat larpers friend
+}
+# Director+ roles that can always ping (leave as is unless you want to change them).
+PING_BYPASS_STAFF_ROLE_IDS = {
     ROLE_IDS["trial_director"],
     ROLE_IDS["senior_drc"], ROLE_IDS["drc"], ROLE_IDS["axelle"], ROLE_IDS["dev"],
     ROLE_IDS["main_founder"], ROLE_IDS["founder"], ROLE_IDS["co_owner"],
 }
+# Final combined set used by the bot - don't edit this one.
+PING_BYPASS_ROLE_IDS = PING_BYPASS_EXTRA_ROLE_IDS | PING_BYPASS_STAFF_ROLE_IDS
 USER_MENTION_PATTERN = re.compile(r"<@!?(\d{15,22})>")
 
 
