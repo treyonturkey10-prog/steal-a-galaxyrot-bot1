@@ -9154,7 +9154,7 @@ endpoll [message id]|Ends a poll early.|endpoll 123456789012345678
 tts join|Reads your voice channel chat out loud.|tts join
 tts leave|Stops reading and leaves voice.|tts leave
 report @user <reason>|Reports someone to the Manager Team.|report @user spamming
-=g.m [@user]|Shows message counts. Today resets at 9 PM Eastern.|g.m
+=g.m [@user | user ID | name]|Shows today, week, month and total messages. They reset at 9 PM Eastern. `g.m top week` shows the leaderboard.|g.m 1390060633856409745
 timestamp <when>|Makes a Discord timestamp.|timestamp 2h
 color <hex>|Previews a color.|color #6f42c1
 calc <math>|Quick calculator.|calc (12 + 8) * 3
@@ -15589,37 +15589,201 @@ except Exception:
     GM_TIMEZONE = timezone(timedelta(hours=-5))
     logger.warning("No timezone data; g.m Today resets at 9 PM EST all year")
 
-db.execute("""CREATE TABLE IF NOT EXISTS gm_today (
+# Message counts are counted by this bot itself, one row per person per "message day".
+# Day, week and month all roll over at 9 PM US Eastern (the same moment the day starts over),
+# so nothing has to be reset by hand: a new day / week / month simply starts a fresh count.
+#   week  = Monday -> Sunday   (set GM_WEEK_STARTS_MONDAY = False for Sunday -> Saturday)
+#   month = 1st -> last day of the month
+GM_WEEK_STARTS_MONDAY = True
+GM_KEEP_DAYS = 120   # daily rows older than this are deleted (the running total is kept separately)
+
+db.execute("""CREATE TABLE IF NOT EXISTS gm_counts (
     guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id, day)
+)""")
+db.execute("""CREATE TABLE IF NOT EXISTS gm_totals (
+    guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, count INTEGER NOT NULL,
     PRIMARY KEY (guild_id, user_id)
 )""")
+db.execute("CREATE TABLE IF NOT EXISTS gm_meta (key TEXT PRIMARY KEY, value TEXT)")
 db.commit()
 
 
 def gm_day(moment):
-    """The message day a time belongs to. A new day begins at 9 PM Eastern."""
+    """The message day a time belongs to (ISO date). A new day begins at 9 PM Eastern."""
     # 9 PM is 3 hours before midnight, so shift the wall clock forward 3 hours.
     return (moment.astimezone(GM_TIMEZONE) + timedelta(hours=3)).date().isoformat()
 
 
-def count_today_message(guild_id, user_id, moment):
+def gm_period_starts(moment):
+    """(today, first day of this week, first day of this month) as ISO dates."""
+    today = datetime.fromisoformat(gm_day(moment)).date()
+    back = today.weekday() if GM_WEEK_STARTS_MONDAY else (today.weekday() + 1) % 7
+    return today.isoformat(), (today - timedelta(days=back)).isoformat(), today.replace(day=1).isoformat()
+
+
+# One-time move of the old "today only" counts into the new tables.
+try:
+    if not db.execute("SELECT 1 FROM gm_meta WHERE key='today_migrated'").fetchone():
+        try:
+            for _g, _u, _d, _c in db.execute("SELECT guild_id, user_id, day, count FROM gm_today").fetchall():
+                db.execute("INSERT INTO gm_counts VALUES(?,?,?,?) ON CONFLICT(guild_id, user_id, day) DO NOTHING",
+                           (_g, _u, _d, _c))
+                db.execute("INSERT INTO gm_totals VALUES(?,?,?) ON CONFLICT(guild_id, user_id) "
+                           "DO UPDATE SET count=count+excluded.count", (_g, _u, _c))
+        except sqlite3.OperationalError:
+            pass   # no old table: fresh install
+        db.execute("INSERT OR IGNORE INTO gm_meta VALUES('today_migrated', '1')")
+    db.execute("INSERT OR IGNORE INTO gm_meta VALUES('counting_since', ?)", (gm_day(datetime.now(timezone.utc)),))
+    db.commit()
+except Exception:
+    logger.exception("g.m: could not prepare the message count tables")
+
+_gm_last_prune = None
+
+
+def gm_prune(today_label):
+    global _gm_last_prune
+    if _gm_last_prune == today_label:
+        return
+    _gm_last_prune = today_label
+    cutoff = (datetime.fromisoformat(today_label).date() - timedelta(days=GM_KEEP_DAYS)).isoformat()
+    db.execute("DELETE FROM gm_counts WHERE day < ?", (cutoff,))
+
+
+def gm_count_message(guild_id, user_id, moment):
+    day = gm_day(moment)
     db.execute(
-        "INSERT INTO gm_today VALUES(?,?,?,1) ON CONFLICT(guild_id, user_id) DO UPDATE SET "
-        "count=CASE WHEN gm_today.day=excluded.day THEN gm_today.count+1 ELSE 1 END, day=excluded.day",
-        (guild_id, user_id, gm_day(moment)),
-    )
+        "INSERT INTO gm_counts VALUES(?,?,?,1) ON CONFLICT(guild_id, user_id, day) DO UPDATE SET count=count+1",
+        (guild_id, user_id, day))
+    db.execute(
+        "INSERT INTO gm_totals VALUES(?,?,1) ON CONFLICT(guild_id, user_id) DO UPDATE SET count=count+1",
+        (guild_id, user_id))
+    gm_prune(day)
     db.commit()
 
 
-def get_today_count(guild_id, user_id, moment):
-    row = db.execute(
-        "SELECT count FROM gm_today WHERE guild_id=? AND user_id=? AND day=?",
-        (guild_id, user_id, gm_day(moment)),
-    ).fetchone()
-    return int(row[0]) if row else 0
+def gm_get_counts(guild_id, user_id, moment):
+    """-> (today, this week, this month, total)"""
+    today, week_start, month_start = gm_period_starts(moment)
+    rows = db.execute("SELECT day, count FROM gm_counts WHERE guild_id=? AND user_id=? AND day>=?",
+                      (guild_id, user_id, min(week_start, month_start))).fetchall()
+    day_n = sum(c for d, c in rows if d == today)
+    week_n = sum(c for d, c in rows if week_start <= d <= today)
+    month_n = sum(c for d, c in rows if month_start <= d <= today)
+    row = db.execute("SELECT count FROM gm_totals WHERE guild_id=? AND user_id=?", (guild_id, user_id)).fetchone()
+    return day_n, week_n, month_n, int(row[0]) if row else 0
+
+
+GM_TOP_PERIODS = {
+    "today": "Today", "day": "Today", "d": "Today",
+    "week": "This Week", "w": "This Week",
+    "month": "This Month", "m": "This Month",
+    "total": "Total", "all": "Total", "t": "Total",
+}
+
+
+def gm_top(guild_id, period_label, moment, limit=10):
+    today, week_start, month_start = gm_period_starts(moment)
+    if period_label == "Total":
+        return db.execute("SELECT user_id, count FROM gm_totals WHERE guild_id=? ORDER BY count DESC LIMIT ?",
+                          (guild_id, limit)).fetchall()
+    start = {"Today": today, "This Week": week_start, "This Month": month_start}[period_label]
+    return db.execute(
+        "SELECT user_id, SUM(count) AS c FROM gm_counts WHERE guild_id=? AND day BETWEEN ? AND ? "
+        "GROUP BY user_id ORDER BY c DESC LIMIT ?", (guild_id, start, today, limit)).fetchall()
 
 
 _gm_last_used = {}
+# g.m                 -> your messages          g.m @user | g.m 1390060633856409745 | g.m username
+# (reply to someone)  -> g.m                    g.m top [today|week|month|total]   (also: g.top week)
+_GM_CMD_RE = re.compile(r"\s*g\.(m|top)\b(?:\s+(.*?))?\s*", re.I | re.S)
+
+
+async def _gm_resolve_target(message, arg):
+    """Who is being looked up? -> (user_id, name, avatar_url) or None."""
+    guild = message.guild
+    arg = (arg or "").strip()
+    if not arg:   # nothing typed: the person you replied to, else yourself
+        ref = message.reference.resolved if message.reference else None
+        who = ref.author if isinstance(ref, discord.Message) else message.author
+        return who.id, who.name, who.display_avatar.url
+    found = re.fullmatch(r"<@!?(\d{15,22})>|(\d{15,22})", arg)
+    if found:   # mention or plain user ID (works for people who left the server too)
+        uid = int(found.group(1) or found.group(2))
+        who = guild.get_member(uid)
+        if who is None:
+            try:
+                who = await bot.fetch_user(uid)
+            except discord.HTTPException:
+                return None
+        return uid, who.name, who.display_avatar.url
+    wanted = arg.lstrip("@").lower()
+    exact = [m for m in guild.members
+             if wanted in {m.name.lower(), m.display_name.lower(), (m.global_name or "").lower()}]
+    if not exact:
+        exact = [m for m in guild.members
+                 if m.name.lower().startswith(wanted) or m.display_name.lower().startswith(wanted)]
+    if len(exact) != 1:
+        return None
+    return exact[0].id, exact[0].name, exact[0].display_avatar.url
+
+
+async def _gm_send_counts(message, arg):
+    target = await _gm_resolve_target(message, arg)
+    if target is None:
+        return await message.channel.send(
+            "I couldn't find that person. Use a mention, their user ID, or their exact username.", delete_after=15)
+    uid, name, avatar = target
+    values = gm_get_counts(message.guild.id, uid, discord.utils.utcnow())
+    if uid == message.author.id:   # this g.m message is counted right after the panel is sent
+        values = tuple(v + 1 for v in values)
+    lines = [f"{label}: **{value:,}**" for label, value in zip(MESSAGE_STAT_LABELS, values)]
+    since = db.execute("SELECT value FROM gm_meta WHERE key='counting_since'").fetchone()
+    embed = discord.Embed(description="Messages Sent:\n\n" + "\n".join(lines),
+                          color=discord.Color.from_rgb(160, 196, 255), timestamp=discord.utils.utcnow())
+    embed.set_author(name=f"{name}'s Messages", icon_url=avatar)
+    embed.set_thumbnail(url=avatar)
+    embed.set_footer(text=(f"Counting since {since[0]} · " if since else "") + "Day, week and month reset at 9 PM Eastern")
+    await message.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def _gm_send_top(message, arg):
+    label = GM_TOP_PERIODS.get((arg or "").strip().lower().split(" ")[0] or "month")
+    if label is None:
+        return await message.channel.send("Use `g.m top today`, `week`, `month` or `total`.", delete_after=15)
+    rows = gm_top(message.guild.id, label, discord.utils.utcnow())
+    if not rows:
+        return await message.channel.send("Nobody has any messages counted for that yet.", delete_after=15)
+    lines = [f"**{i}.** <@{uid}> · {count:,}" for i, (uid, count) in enumerate(rows, start=1)]
+    embed = discord.Embed(title=f"Top Messages · {label}", description="\n".join(lines),
+                          color=discord.Color.from_rgb(160, 196, 255), timestamp=discord.utils.utcnow())
+    embed.set_footer(text="Day, week and month reset at 9 PM Eastern")
+    await message.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def _gm_answer(message):
+    if message.author.id in COMMAND_BANNED_USER_IDS:
+        return
+    match = _GM_CMD_RE.fullmatch(message.content or "")
+    if not match:
+        return
+    now = time.time()
+    if now - _gm_last_used.get(message.author.id, 0) < 3:   # just enough to stop spam
+        return
+    _gm_last_used[message.author.id] = now
+    kind, arg = match.group(1).lower(), (match.group(2) or "").strip()
+    if kind == "m" and arg.split(None, 1)[:1] == ["top"]:
+        kind, arg = "top", arg[3:].strip()
+    try:
+        if kind == "top":
+            await _gm_send_top(message, arg)
+        else:
+            await _gm_send_counts(message, arg)
+    except discord.HTTPException:
+        logger.exception("g.m failed in channel %s", message.channel.id)
+    except Exception:
+        logger.exception("g.m crashed in channel %s", message.channel.id)
 
 
 async def _message_stats_listener(message):
@@ -15629,44 +15793,12 @@ async def _message_stats_listener(message):
         return save_message_stats(message)
     if message.author.bot:
         return
-    count_today_message(message.guild.id, message.author.id, message.created_at)
-    if message.author.id in COMMAND_BANNED_USER_IDS:
-        return
-    match = re.fullmatch(r"\s*g\.m(?:\s+<@!?(\d+)>)?\s*", message.content or "", re.I)
-    if not match:
-        return
-    now = time.time()
-    if now - _gm_last_used.get(message.author.id, 0) < 10:
-        return
-    _gm_last_used[message.author.id] = now
-
-    member = message.guild.get_member(int(match.group(1))) if match.group(1) else message.author
-    if member is None:
-        return
+    # The panel goes out immediately in the same channel; counting happens after it is sent.
+    await _gm_answer(message)
     try:
-        # Give Giveaway Boat a moment, in case it is answering with fresh numbers.
-        await asyncio.sleep(3)
-        row = get_message_stats(message.guild.id, member.name)
-        if row is None:
-            async for old in message.channel.history(limit=200):
-                save_message_stats(old)
-            row = get_message_stats(message.guild.id, member.name)
-        today = get_today_count(message.guild.id, member.id, discord.utils.utcnow())
-        lines = [f"Today: **{today:,}**"]
-        if row is None:
-            lines.append("\nUse Giveaway Boat's **/messages** once to add week, month and total.")
-        else:
-            lines += [f"{label}: **{value:,}**" for label, value in zip(MESSAGE_STAT_LABELS[1:], row[1:4])]
-            lines.append(f"\nWeek, month and total updated <t:{int(row[4])}:R>")
-        description = "Messages Sent:\n\n" + "\n".join(lines)
-        embed = discord.Embed(description=description, color=discord.Color.from_rgb(160, 196, 255),
-                              timestamp=discord.utils.utcnow())
-        embed.set_author(name=f"{member.name}'s Messages", icon_url=member.display_avatar.url)
-        embed.set_thumbnail(url=member.display_avatar.url)
-        embed.set_footer(text="Today resets at 9 PM Eastern")
-        await message.channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
-    except discord.HTTPException:
-        logger.exception("g.m failed in channel %s", message.channel.id)
+        gm_count_message(message.guild.id, message.author.id, message.created_at)
+    except Exception:
+        logger.exception("g.m: could not count a message")
 
 
 async def _message_stats_edit_listener(before, after):
@@ -15879,8 +16011,8 @@ BOT_UPDATE_SECTIONS = [
      "Jokes, would you rather, truth or dare, number guessing, word scramble and more. "
      "Type `+fun` to see them all."),
     ("💬  Message Count",
-     "Type `g.m` to check your messages. Your daily count resets at 9 PM Eastern. "
-     "Other totals come from your last Giveaway Boat `/messages` panel."),
+     "Type `g.m` to check your messages, or `g.m @user` / `g.m <user ID>` for someone else. "
+     "Today, week and month counts reset on their own at 9 PM Eastern. `g.m top week` shows the leaderboard."),
     ("🛡️  Moderation",
      "Blacklisted words and Discord server invites are now removed, and the Manager Team is alerted."),
     ("🚨  Reports", "Use `+report @user reason` to reach the Manager Team."),
@@ -17129,6 +17261,8 @@ async def _tts_player(guild, queue, skip_event):
                 ready = await current
                 if ready is None:
                     continue
+                if _music_blocks_tts(guild.id):
+                    continue   # music is playing: stay quiet, never talk over it
                 waited = 0.0
                 while (voice is None or not voice.is_connected()) and waited < 15:
                     await asyncio.sleep(0.25)
@@ -17268,6 +17402,17 @@ async def tts_join(member):
         need = role.mention if role else "the required role"
         return False, f"You need {need} to use TTS here."
 
+    if guild.id in _music_sessions:
+        _vc = guild.voice_client
+        if not (_vc and _vc.is_connected() and _vc.channel and _vc.channel.id == channel.id):
+            _where = _vc.channel.mention if _vc and _vc.channel else "a voice channel"
+            return False, f"🎵 Music is playing in {_where}. Join that channel to turn on TTS there."
+        _tts_manual_leave.discard(guild.id)
+        _tts_sticky_save(guild.id, channel.id)
+        _tts_ensure_session(guild, channel.id)
+        return True, (f"✅ 🔊 TTS is on in {channel.mention}. I stay quiet while music plays "
+                      f"and read chat again when the music stops.")
+
     # Stop the background rejoin loop so it cannot fight with this manual join
     _old = _tts_rejoin_tasks.pop(guild.id, None)
     if _old and not _old.done():
@@ -17344,6 +17489,14 @@ async def tts_leave(member):
     if not in_same and not is_staff_member(member):
         return False, "Join my voice channel to make me leave."
     ch_mention = channel.mention if channel else "the voice channel"
+    if guild.id in _music_sessions:
+        _tts_manual_leave.add(guild.id)
+        _tts_sticky_clear(guild.id)
+        _task = _tts_rejoin_tasks.pop(guild.id, None)
+        if _task and not _task.done():
+            _task.cancel()
+        _tts_end_session(guild.id)
+        return True, "✅ 🔇 TTS is off. The music keeps playing, use `/music stop` to end it."
     # Explicit leave — do not auto-rejoin until someone joins again
     _tts_manual_leave.add(guild.id)
     _tts_sticky_clear(guild.id)
@@ -17403,6 +17556,8 @@ async def tts_say(member, text: str):
     session = _tts_sessions.get(guild.id)
     if not session or voice is None or not voice.is_connected():
         return False, "I'm not in a voice channel. Use `/join` first."
+    if _music_blocks_tts(guild.id):
+        return False, "🎵 Music is playing, so TTS is paused until it stops."
     settings = tts_get_settings(guild.id)
     if (guild.id, member.id) in _tts_banned:
         return False, "You're blocked from using TTS in this server."
@@ -17468,6 +17623,8 @@ async def tts_test(member):
     session = _tts_sessions.get(guild.id)
     if not session or voice is None or not voice.is_connected():
         return False, "I'm not in a voice channel. Use `/join` first."
+    if _music_blocks_tts(guild.id):
+        return False, "🎵 Music is playing, so TTS is paused until it stops."
     diag = tts_diagnostics()
     _tts_last_error.pop(guild.id, None)
     _tts_last_peak.pop(guild.id, None)
@@ -18350,6 +18507,8 @@ def _tts_queue_message(message):
     """Shared path used by the on_message listener."""
     if message.guild is None:
         return
+    if _music_blocks_tts(message.guild.id):
+        return   # music is playing: TTS stays quiet until it stops
     if message.author.id in COMMAND_BANNED_USER_IDS:
         return
     if bot.user and message.author.id == bot.user.id:
@@ -18377,7 +18536,7 @@ def _tts_queue_message(message):
     if settings.get("bot_ignore") and message.author.bot:
         return
     content_raw = message.content or ""
-    if content_raw.startswith(PREFIX):
+    if content_raw.startswith(PREFIX) or re.match(r"\s*g\.(m|top)\b", content_raw, re.I):
         return
     if not _tts_can_use(message.author, settings) and not is_staff_member(message.author):
         return
@@ -18424,6 +18583,8 @@ async def _tts_autojoin_check(member, before, after):
         if before.channel is not None and before.channel.id == after.channel.id:
             return  # mute/deafen/etc, not a join
         guild = member.guild
+        if guild.id in _music_sessions:
+            return   # music is playing: don't pull the bot away
         settings = tts_get_settings(guild.id)
         if not settings.get("autojoin", False):
             return
@@ -19430,6 +19591,935 @@ async def glist_prefix(ctx):
         link = f"https://discord.com/channels/{r['guild_id']}/{r['channel_id']}/{r['message_id']}"
         lines.append(f"**#{r['id']}** [{r['prize'][:60]}]({link}) · ends <t:{int(r['ends_at'])}:R> · {_gw_entry_count(r['id'])[0]} entries")
     await ctx.send("\n".join(lines))
+
+
+# #############################################################################
+# MUSIC PLAYER  —  /music play | skip | stop | pause | resume | queue | nowplaying
+#                               loop | volume | shuffle | remove | clear
+#
+#  • Only members with MUSIC_ROLE_ID, or any staff role / admin / owner, can use it.
+#  • Plays YouTube, SoundCloud, Bandcamp, Twitch, Mixcloud, direct mp3 / radio streams and
+#    any other site yt-dlp supports (links, playlists and albums), or a plain text search.
+#  • Spotify track / album / playlist links are read and each song is found on YouTube
+#    (Spotify itself can't be streamed by bots).
+#  • On demand, not 24/7: it joins when someone uses /music play, and leaves by itself when the
+#    queue ends, when everyone has left the channel, or on /music stop.
+#  • Works with the TTS reader: TTS stays quiet while a song is loaded/playing and starts reading
+#    chat again when the music stops. Chat typed during the music is not read (no backlog).
+#    If TTS is already in a channel, music plays in that same channel (and stays when music ends).
+#  • Needs on the host:  yt-dlp[default]  PyNaCl  davey==0.1.7  imageio-ffmpeg  (+ libopus)
+#    YouTube also needs a JavaScript runtime (Deno, or Node 22+) installed on the host.
+#  • Optional env vars: MUSIC_IDLE_SECONDS, MUSIC_EMPTY_SECONDS, MUSIC_COOKIES_FILE (cookies.txt for YouTube blocks / age limits),
+#    MUSIC_JS_RUNTIME (e.g. node), MUSIC_MAX_QUEUE, MUSIC_MAX_PLAYLIST.
+# #############################################################################
+import shlex
+
+MUSIC_ROLE_ID = 1549923640487706695          # besides staff, this role may use /music
+MUSIC_MAX_QUEUE = int(os.getenv("MUSIC_MAX_QUEUE", "500"))
+MUSIC_MAX_PLAYLIST = int(os.getenv("MUSIC_MAX_PLAYLIST", "200"))
+MUSIC_DEFAULT_VOLUME = 0.5
+MUSIC_FFMPEG_BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
+MUSIC_FFMPEG_OPTIONS = "-vn"
+MUSIC_FOOTER = "GALAXY  ·  MUSIC"
+MUSIC_IDLE_SECONDS = int(os.getenv("MUSIC_IDLE_SECONDS", "120"))     # leave this long after the queue ends
+MUSIC_EMPTY_SECONDS = int(os.getenv("MUSIC_EMPTY_SECONDS", "180"))   # leave this long after everyone left
+
+class MusicSession:
+    """Everything the player remembers for one server."""
+
+    def __init__(self, guild_id, channel_id, text_channel_id=None):
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.text_channel_id = text_channel_id
+        self.queue = []              # upcoming tracks
+        self.current = None          # track being played
+        self.loop = "off"            # off | track | queue
+        self.volume = MUSIC_DEFAULT_VOLUME
+        self.wake = asyncio.Event()  # set when something is added to the queue
+        self.skip_requested = False
+        self.stopping = False
+        self.task = None
+        self.source = None           # live audio source (for volume changes)
+        self.started_at = None       # monotonic time the current track started
+        self.paused_at = None
+        self.paused_total = 0.0
+        self.fail_streak = 0
+        self.connect_failures = 0
+        self.connected_once = False
+        self.idle_since = None
+        self.empty_since = None
+        self.leave_reason = None
+        self.last_notice = -1e9
+
+
+_music_sessions = {}   # guild_id -> MusicSession
+
+
+# ----------------------------------------------------------------------------- permissions
+def music_can_use(member):
+    """Music role, or any staff role / admin / server owner / special user."""
+    if member is None or not hasattr(member, "roles"):
+        return False
+    if any(r.id == MUSIC_ROLE_ID for r in member.roles):
+        return True
+    return is_staff_member(member)
+
+
+async def _music_guard(interaction):
+    """Return True if this person may use the music player, else tell them why (privately)."""
+    if interaction.guild is None:
+        await interaction.response.send_message("The music player only works inside a server.", ephemeral=True)
+        return False
+    if not music_can_use(interaction.user):
+        await interaction.response.send_message(
+            f"🎵 You need <@&{MUSIC_ROLE_ID}> or a staff role to use the music player.", ephemeral=True)
+        return False
+    return True
+
+
+def _music_embed(text, title="GALAXY  /  MUSIC"):
+    return build_galaxy_embed(text, title=title, color=GALAXY_ACCENT, footer=MUSIC_FOOTER)
+
+
+# ----------------------------------------------------------------------------- small helpers
+def _music_fmt_duration(seconds):
+    if not seconds:
+        return "live / ?"
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _music_trim(text, n=70):
+    text = str(text or "").replace("\n", " ").strip()
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _music_elapsed(session):
+    if session.started_at is None:
+        return 0
+    now = time.monotonic()
+    paused = session.paused_total + ((now - session.paused_at) if session.paused_at else 0.0)
+    return max(0, int(now - session.started_at - paused))
+
+
+def _music_blocks_tts(guild_id):
+    """True while a song is loaded / playing / paused: TTS must not talk over it."""
+    s = _music_sessions.get(guild_id)
+    return bool(s and s.current is not None)
+
+
+def _music_tts_conflict(guild):
+    """TTS wants the bot in a channel (sticky) but has no live session: rare, ask them to /leave."""
+    if guild.id in _tts_sessions:
+        return False
+    try:
+        row = db.execute("SELECT 1 FROM tts_sticky WHERE guild_id=? AND active=1", (guild.id,)).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _music_missing_requirements():
+    import importlib.util
+    missing = []
+    if importlib.util.find_spec("yt_dlp") is None:
+        missing.append("yt-dlp (add `yt-dlp[default]` to the host Packages)")
+    if importlib.util.find_spec("nacl") is None:
+        missing.append("PyNaCl")
+    dv = tts_davey_problem()
+    if dv:
+        missing.append(dv)
+    try:
+        if not tts_opus_ready():
+            missing.append("libopus (system Opus library)")
+    except Exception:
+        missing.append("libopus (system Opus library)")
+    if tts_ffmpeg_path() is None:
+        missing.append("ffmpeg (add `imageio-ffmpeg` to the host Packages)")
+    return missing
+
+
+# ----------------------------------------------------------------------------- Spotify (links -> song names)
+_SPOTIFY_URL_RE = re.compile(
+    r"open\.spotify\.com/(?:intl-[a-z]{2,3}(?:-[a-z]{2,4})?/)?(?:embed/)?(?:user/[^/\s]+/)?"
+    r"(track|album|playlist)/([A-Za-z0-9]{22})", re.I)
+_SPOTIFY_URI_RE = re.compile(r"spotify:(?:user:[^:\s]+:)?(track|album|playlist):([A-Za-z0-9]{22})", re.I)
+_SPOTIFY_SHORT_RE = re.compile(r"https?://(?:spotify\.link|spotify\.app\.link)/\S+", re.I)
+
+
+def _music_parse_spotify(text):
+    """('track'|'album'|'playlist', id) for a Spotify link / URI, else None."""
+    m = _SPOTIFY_URL_RE.search(text) or _SPOTIFY_URI_RE.search(text)
+    if not m:
+        return None
+    return m.group(1).lower(), m.group(2)
+
+
+def _music_parse_spotify_html(html):
+    """Read the song list out of Spotify's public embed page. -> (name, [(title, artist), ...])"""
+    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
+    if not m:
+        raise RuntimeError("I couldn't read that Spotify link. Is the playlist public?")
+    data = json.loads(m.group(1))
+    entity = (((data.get("props") or {}).get("pageProps") or {}).get("state") or {}).get("data", {}).get("entity") or {}
+    if not entity:
+        raise RuntimeError("Spotify didn't give me any songs for that link. Is it public?")
+
+    def clean(s):
+        return re.sub(r"\s+", " ", str(s or "").replace("\xa0", " ")).strip()
+
+    items = []
+    for t in entity.get("trackList") or []:
+        title, artist = clean(t.get("title")), clean(t.get("subtitle"))
+        if title:
+            items.append((title, artist))
+    if not items:   # a single track
+        title = clean(entity.get("title") or entity.get("name"))
+        artists = entity.get("artists") or []
+        artist = clean(entity.get("subtitle")) or ", ".join(clean(a.get("name")) for a in artists if isinstance(a, dict))
+        if title:
+            items.append((title, artist))
+    name = clean(entity.get("name") or entity.get("title")) or "Spotify"
+    return name, items
+
+
+async def _music_spotify_items(kind, sid):
+    import aiohttp
+    headers = {
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"),
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as http:
+        async with http.get(f"https://open.spotify.com/embed/{kind}/{sid}") as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Spotify answered HTTP {resp.status} for that link.")
+            html = await resp.text()
+    return _music_parse_spotify_html(html)
+
+
+async def _music_follow_short_link(url):
+    import aiohttp
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as http:
+            async with http.get(url, allow_redirects=True) as resp:
+                return str(resp.url)
+    except Exception:
+        return url
+
+
+# ----------------------------------------------------------------------------- yt-dlp (everything else)
+def _music_ydl_opts():
+    opts = {
+        "format": "bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "ignoreerrors": False,
+        "socket_timeout": 20,
+        "retries": 3,
+        "cachedir": False,
+        "source_address": "0.0.0.0",   # IPv4: YouTube often rejects hosts' IPv6 ranges
+    }
+    cookies = (os.getenv("MUSIC_COOKIES_FILE") or "").strip()
+    if cookies and os.path.exists(cookies):
+        opts["cookiefile"] = cookies
+    runtime = (os.getenv("MUSIC_JS_RUNTIME") or "").strip()
+    if runtime:   # only needed when Deno isn't on PATH (e.g. "node")
+        opts["js_runtimes"] = {runtime: {}}
+        opts["remote_components"] = ["ejs:github"]
+    return opts
+
+
+def _music_extract_blocking(query, flat):
+    import yt_dlp
+    opts = _music_ydl_opts()
+    if flat:
+        radio_mix = "list=RD" in query or "start_radio" in query
+        opts.update({"extract_flat": "in_playlist", "noplaylist": bool(radio_mix),
+                     "playlistend": MUSIC_MAX_PLAYLIST})
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(query, download=False)
+
+
+def _music_tracks_from_info(info, requester_id):
+    """yt-dlp result (single video, playlist or search) -> list of track dicts."""
+    if not info:
+        return []
+    entries = info.get("entries")
+    if entries is None:
+        entries = [info]
+    tracks = []
+    for e in entries:
+        if not e:
+            continue
+        url = e.get("webpage_url") or e.get("url")
+        if not url and e.get("id") and str(e.get("ie_key") or "").lower() == "youtube":
+            url = f"https://www.youtube.com/watch?v={e['id']}"
+        if not url or not str(url).startswith(("http://", "https://")):
+            continue
+        dur = e.get("duration")
+        tracks.append({
+            "title": str(e.get("title") or url),
+            "query": url,
+            "duration": int(dur) if isinstance(dur, (int, float)) and dur else None,
+            "requester": requester_id,
+        })
+    return tracks
+
+
+def _music_resolve_blocking(query):
+    """Get a fresh stream URL for a track right before it plays (stream URLs expire)."""
+    import yt_dlp
+    try:
+        with yt_dlp.YoutubeDL(_music_ydl_opts()) as ydl:
+            info = ydl.extract_info(query, download=False)
+    except Exception:
+        if str(query).lower().startswith(("http://", "https://")):
+            # not a site yt-dlp knows: maybe a plain mp3 / radio stream, let ffmpeg try it directly
+            return {"stream_url": query, "title": None, "duration": None, "page_url": query, "headers": {}}
+        raise
+    if info and info.get("entries"):
+        info = next((e for e in info["entries"] if e), None)
+    if not info:
+        raise RuntimeError("No results.")
+    stream = info.get("url")
+    if not stream:
+        fmts = [f for f in (info.get("formats") or []) if f.get("url") and f.get("acodec") not in (None, "none")]
+        if not fmts:
+            raise RuntimeError("No playable audio found.")
+        stream = fmts[-1]["url"]
+    return {
+        "stream_url": stream,
+        "title": info.get("title"),
+        "duration": info.get("duration"),
+        "page_url": info.get("webpage_url") or query,
+        "headers": info.get("http_headers") or {},
+    }
+
+
+async def _music_expand(raw, requester_id, search_source="youtube"):
+    """Turn what the person typed into (label, [tracks]). Raises RuntimeError with a friendly message."""
+    raw = (raw or "").strip()
+    if _SPOTIFY_SHORT_RE.search(raw):
+        raw = await _music_follow_short_link(_SPOTIFY_SHORT_RE.search(raw).group(0))
+    sp = _music_parse_spotify(raw)
+    if sp:
+        kind, sid = sp
+        name, items = await _music_spotify_items(kind, sid)
+        if not items:
+            raise RuntimeError("That Spotify link has no songs I can read.")
+        items = items[:MUSIC_MAX_PLAYLIST]
+        tracks = []
+        for title, artist in items:
+            label = f"{artist} - {title}" if artist else title
+            tracks.append({"title": label, "query": f"ytsearch1:{label}", "duration": None, "requester": requester_id})
+        label = f"Spotify {kind} **{_music_trim(name, 60)}**" if kind != "track" else f"**{_music_trim(tracks[0]['title'], 80)}**"
+        return label, tracks
+
+    is_url = bool(re.match(r"https?://", raw, re.I))
+    if is_url:
+        query = raw
+    else:
+        query = ("scsearch1:" if search_source == "soundcloud" else "ytsearch1:") + raw
+    try:
+        info = await asyncio.wait_for(asyncio.to_thread(_music_extract_blocking, query, True), timeout=90)
+    except asyncio.TimeoutError:
+        raise RuntimeError("That took too long to load. Try again.")
+    except Exception as exc:
+        if is_url:   # unknown site / direct stream: let ffmpeg try it as-is
+            return f"**{_music_trim(raw, 80)}**", [{"title": raw, "query": raw, "duration": None, "requester": requester_id}]
+        raise RuntimeError(f"Search failed: {_music_trim(exc, 150)}")
+    tracks = _music_tracks_from_info(info, requester_id)
+    if not tracks:
+        raise RuntimeError("I couldn't find anything for that.")
+    tracks = tracks[:MUSIC_MAX_PLAYLIST]
+    if len(tracks) == 1:
+        return f"**{_music_trim(tracks[0]['title'], 80)}**", tracks
+    return f"playlist **{_music_trim(info.get('title') or 'playlist', 60)}**", tracks
+
+
+# ----------------------------------------------------------------------------- voice + player loop
+async def _music_connect(guild, channel):
+    try:
+        tts_opus_ready()
+    except Exception:
+        pass
+    voice = guild.voice_client
+    try:
+        if voice and voice.is_connected():
+            if voice.channel and voice.channel.id == channel.id:
+                return True
+            await voice.move_to(channel)
+            return True
+        if voice:   # half-dead connection
+            try:
+                await voice.disconnect(force=True)
+            except Exception:
+                pass
+        await channel.connect(timeout=30, reconnect=True, self_deaf=True)
+        if isinstance(channel, discord.StageChannel):
+            try:
+                await guild.me.edit(suppress=False)
+            except Exception:
+                pass
+        return True
+    except Exception:
+        logger.exception("music connect failed guild=%s channel=%s", guild.id, channel.id)
+        return False
+
+
+async def _music_notice(session, text):
+    """Tell the text channel something went wrong (at most once a minute, so it can't spam)."""
+    if time.monotonic() - session.last_notice < 60 or not session.text_channel_id:
+        return
+    session.last_notice = time.monotonic()
+    ch = bot.get_channel(session.text_channel_id)
+    if ch is not None:
+        try:
+            await ch.send(embed=_music_embed(text), delete_after=60)
+        except Exception:
+            pass
+
+
+async def _music_release_voice(guild):
+    """Music is over: stop the audio. Leave the channel unless the TTS reader still needs it."""
+    voice = guild.voice_client if guild is not None else None
+    if voice is None:
+        return
+    try:
+        voice.stop()
+    except Exception:
+        pass
+    if guild.id in _tts_sessions:
+        return   # TTS keeps this connection and starts talking again
+    try:
+        await voice.disconnect(force=True)
+    except Exception:
+        pass
+
+
+async def _music_finish(session, guild, reason=None):
+    """The player ended by itself (queue over, alone, lost connection): leave and clean up."""
+    if _music_sessions.get(session.guild_id) is session:
+        _music_sessions.pop(session.guild_id, None)
+    session.stopping = True
+    session.queue.clear()
+    session.current = None
+    await _music_release_voice(guild)
+    if reason:
+        await _music_notice(session, reason)
+
+
+def _music_alone_too_long(session, guild):
+    voice = guild.voice_client
+    ch = voice.channel if voice else None
+    if ch is None or any(not m.bot for m in ch.members):
+        session.empty_since = None
+        return False
+    if session.empty_since is None:
+        session.empty_since = time.monotonic()
+        return False
+    return time.monotonic() - session.empty_since >= MUSIC_EMPTY_SECONDS
+
+
+async def _music_ensure_voice(session, guild):
+    """Join the channel (a few tries). If we get disconnected later, the music ends."""
+    voice = guild.voice_client
+    if voice and voice.is_connected() and voice.channel:
+        if voice.channel.id != session.channel_id:   # someone dragged the bot: follow the move
+            session.channel_id = voice.channel.id
+        session.connected_once = True
+        session.connect_failures = 0
+        return True
+    if session.connected_once:
+        await _music_finish(session, guild, "I lost the voice connection, so the music has stopped.")
+        return False
+    channel = guild.get_channel(session.channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(session.channel_id)
+        except Exception:
+            channel = None
+    if channel is not None:
+        perms = channel.permissions_for(guild.me)
+        if not (perms.view_channel and perms.connect and perms.speak):
+            await _music_finish(session, guild, f"I need **View Channel**, **Connect** and **Speak** in {channel.mention} to play music.")
+            return False
+        if await _music_connect(guild, channel):
+            session.connected_once = True
+            session.connect_failures = 0
+            return True
+    session.connect_failures += 1
+    if session.connect_failures >= 3:
+        await _music_finish(session, guild, "I couldn't join the voice channel, so the music has stopped.")
+        return False
+    await asyncio.sleep(3)
+    return False
+
+
+async def _music_player_loop(session):
+    guild_id = session.guild_id
+    loop = asyncio.get_running_loop()
+    try:
+        while not session.stopping:
+            guild = bot.get_guild(guild_id)
+            if guild is None:
+                _music_sessions.pop(guild_id, None)
+                return
+            if not await _music_ensure_voice(session, guild):
+                continue
+            if _music_alone_too_long(session, guild):
+                session.leave_reason = "Everyone left the voice channel, so I stopped the music."
+                break
+
+            if session.current is None:
+                if not session.queue:
+                    now = time.monotonic()
+                    if session.idle_since is None:
+                        session.idle_since = now
+                    elif now - session.idle_since >= MUSIC_IDLE_SECONDS:
+                        session.leave_reason = "The queue ended, so I left the voice channel. Use `/music play` to start again."
+                        break
+                    session.wake.clear()
+                    try:
+                        await asyncio.wait_for(session.wake.wait(), timeout=10)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                session.current = session.queue.pop(0)
+            session.idle_since = None
+            track = session.current
+
+            try:
+                resolved = await asyncio.wait_for(asyncio.to_thread(_music_resolve_blocking, track["query"]), timeout=75)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                session.fail_streak += 1
+                logger.warning("music resolve failed (%s): %s", track.get("query"), exc)
+                await _music_notice(session, f"⚠️ I couldn't play **{_music_trim(track.get('title'), 60)}** "
+                                             f"and skipped it.\n`{_music_trim(exc, 160)}`")
+                session.current = None   # bad tracks drop out, even in loop mode
+                if session.fail_streak >= 3:   # everything failing (blocked IP, no JS runtime...): slow down
+                    await asyncio.sleep(min(5 * session.fail_streak, 30))
+                continue
+
+            if resolved.get("title"):
+                track["title"] = resolved["title"]
+            if resolved.get("duration"):
+                track["duration"] = int(resolved["duration"])
+            track["page_url"] = resolved.get("page_url")
+
+            voice = guild.voice_client
+            if voice is None or not voice.is_connected():
+                continue   # ensure_voice decides what happens next
+            if voice.is_playing() or voice.is_paused():
+                voice.stop()
+
+            hdrs = {k: v for k, v in (resolved.get("headers") or {}).items()
+                    if k.lower() in ("user-agent", "referer", "origin", "cookie", "authorization")}
+            before = MUSIC_FFMPEG_BEFORE
+            if hdrs:
+                before += " -headers " + shlex.quote("".join(f"{k}: {v}\r\n" for k, v in hdrs.items()))
+            try:
+                raw_source = discord.FFmpegPCMAudio(
+                    resolved["stream_url"], executable=tts_ffmpeg_path() or "ffmpeg",
+                    before_options=before, options=MUSIC_FFMPEG_OPTIONS)
+                source = discord.PCMVolumeTransformer(raw_source, volume=session.volume)
+            except Exception as exc:
+                logger.exception("music could not start ffmpeg")
+                session.fail_streak += 1
+                session.current = None
+                await _music_notice(session, f"⚠️ I couldn't start ffmpeg: `{_music_trim(exc, 160)}`")
+                await asyncio.sleep(5)
+                continue
+
+            done = asyncio.Event()
+
+            def _after(err, _done=done):
+                if err:
+                    logger.warning("music playback error: %s", err)
+                loop.call_soon_threadsafe(_done.set)
+
+            session.skip_requested = False
+            session.source = source
+            session.paused_at = None
+            session.paused_total = 0.0
+            session.started_at = time.monotonic()
+            voice.play(source, after=_after)
+            while not done.is_set():
+                try:
+                    await asyncio.wait_for(done.wait(), timeout=15)
+                except asyncio.TimeoutError:
+                    if _music_alone_too_long(session, guild):   # nobody is listening any more
+                        session.leave_reason = "Everyone left the voice channel, so I stopped the music."
+                        session.stopping = True
+                        try:
+                            voice.stop()
+                        except Exception:
+                            pass
+
+            played_for = time.monotonic() - session.started_at
+            finished = session.current
+            session.current = None
+            session.source = None
+            session.started_at = None
+            if session.stopping:
+                break
+
+            vc_now = guild.voice_client
+            dropped = vc_now is None or not vc_now.is_connected()
+            if played_for < 3 and not session.skip_requested and not dropped:
+                session.fail_streak += 1     # stream died right away
+                await asyncio.sleep(2)
+            else:
+                session.fail_streak = 0
+
+            if finished and not dropped:
+                if session.fail_streak >= 1 and played_for < 3:
+                    pass                                        # broken stream: drop it
+                elif session.loop == "track" and not session.skip_requested:
+                    session.queue.insert(0, finished)
+                elif session.loop == "queue":
+                    session.queue.append(finished)
+
+        # we left the loop by ourselves (idle / alone): leave the channel and clean up
+        if _music_sessions.get(guild_id) is session:
+            await _music_finish(session, bot.get_guild(guild_id), session.leave_reason)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("music player loop crashed guild=%s", guild_id)
+        if not session.stopping and _music_sessions.get(guild_id) is session:
+            await asyncio.sleep(3)
+            session.task = asyncio.create_task(_music_player_loop(session), name=f"music-{guild_id}")
+
+
+def _music_start_session(guild_id, channel_id, text_channel_id=None):
+    session = MusicSession(guild_id, channel_id, text_channel_id)
+    _music_sessions[guild_id] = session
+    session.task = asyncio.create_task(_music_player_loop(session), name=f"music-{guild_id}")
+    return session
+
+
+async def _music_end_session(guild):
+    session = _music_sessions.pop(guild.id, None)
+    if session is None:
+        return False
+    session.stopping = True
+    session.queue.clear()
+    session.wake.set()
+    session.current = None
+    if session.task and not session.task.done():
+        session.task.cancel()
+    await _music_release_voice(guild)
+    return True
+
+
+# ----------------------------------------------------------------------------- /music commands
+music_group = discord.app_commands.Group(
+    name="music",
+    description="Music player (music role + staff only)",
+    guild_only=True,
+)
+
+
+@music_group.command(name="play", description="Play a song, link or playlist (YouTube, SoundCloud, Spotify, any site...)")
+@discord.app_commands.describe(
+    query="A link (YouTube / SoundCloud / Spotify / website / playlist) or words to search for",
+    source="Where to search when you type words instead of a link",
+    channel="Voice channel to play in (default: your voice channel, or where I already am)",
+    loop="Repeat: the song, the whole queue, or off",
+    play_next="Put it at the front of the queue instead of the end",
+    shuffle="Shuffle the songs of a playlist before adding them",
+)
+@discord.app_commands.rename(play_next="next")
+@discord.app_commands.choices(
+    source=[
+        discord.app_commands.Choice(name="YouTube", value="youtube"),
+        discord.app_commands.Choice(name="SoundCloud", value="soundcloud"),
+    ],
+    loop=[
+        discord.app_commands.Choice(name="Song (repeat this song)", value="track"),
+        discord.app_commands.Choice(name="Queue (repeat everything)", value="queue"),
+        discord.app_commands.Choice(name="Off (play once)", value="off"),
+    ],
+)
+async def music_play_slash(interaction: discord.Interaction, query: str,
+                           source: Optional[discord.app_commands.Choice[str]] = None,
+                           channel: Optional[discord.VoiceChannel] = None,
+                           loop: Optional[discord.app_commands.Choice[str]] = None,
+                           play_next: bool = False,
+                           shuffle: bool = False):
+    if not await _music_guard(interaction):
+        return
+    guild = interaction.guild
+    missing = _music_missing_requirements()
+    if missing:
+        return await interaction.response.send_message(
+            "🎵 The music player isn't set up on the host yet. Missing: " + ", ".join(missing), ephemeral=True)
+    voice = guild.voice_client
+    tts_here = guild.id in _tts_sessions
+    if tts_here and (voice is None or not voice.is_connected()):
+        return await interaction.response.send_message(
+            "🎵 The TTS reader is reconnecting. Try again in a few seconds.", ephemeral=True)
+    if _music_tts_conflict(guild):
+        return await interaction.response.send_message(
+            "🎵 TTS is set to rejoin its voice channel. Try again in a few seconds, or use `/leave` to turn TTS off first.",
+            ephemeral=True)
+
+    session = _music_sessions.get(guild.id)
+    target = channel
+    if tts_here and voice is not None and voice.channel is not None:
+        # TTS already holds the bot in a channel: play in that same channel, for people who are in it
+        mine = interaction.user.voice.channel if interaction.user.voice else None
+        if mine is None or mine.id != voice.channel.id:
+            return await interaction.response.send_message(
+                f"I'm reading chat in {voice.channel.mention}. Join it to play music there "
+                f"(TTS pauses while the music plays).", ephemeral=True)
+        target = voice.channel
+    elif target is None and session is None:
+        target = interaction.user.voice.channel if interaction.user.voice else None
+        if target is None:
+            return await interaction.response.send_message(
+                "Join a voice channel first, or pick one with the `channel` option.", ephemeral=True)
+    if target is not None:
+        perms = target.permissions_for(guild.me)
+        if not (perms.view_channel and perms.connect and perms.speak):
+            return await interaction.response.send_message(
+                f"I need **View Channel**, **Connect** and **Speak** in {target.mention}.", ephemeral=True)
+
+    await interaction.response.defer()
+    try:
+        label, tracks = await _music_expand(query, interaction.user.id, source.value if source else "youtube")
+    except RuntimeError as exc:
+        return await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+    except Exception as exc:
+        logger.exception("music expand failed")
+        return await interaction.followup.send(f"❌ Something went wrong: `{_music_trim(exc, 160)}`", ephemeral=True)
+
+    if shuffle:
+        random.shuffle(tracks)
+    session = _music_sessions.get(guild.id)   # may have been created while we were loading
+    if session is None:
+        session = _music_start_session(guild.id, target.id, interaction.channel_id)
+    elif target is not None and target.id != session.channel_id:
+        session.channel_id = target.id            # move the player to the chosen channel
+        voice = guild.voice_client
+        if voice and voice.is_connected():
+            try:
+                await voice.move_to(target)
+            except Exception:
+                pass
+    session.text_channel_id = interaction.channel_id
+    if loop is not None:
+        session.loop = loop.value
+
+    room = MUSIC_MAX_QUEUE - len(session.queue)
+    if room <= 0:
+        return await interaction.followup.send(f"❌ The queue is full ({MUSIC_MAX_QUEUE} songs).", ephemeral=True)
+    added = tracks[:room]
+    if play_next:
+        session.queue[0:0] = added
+    else:
+        session.queue.extend(added)
+    session.wake.set()
+
+    ahead = (0 if play_next else len(session.queue) - len(added)) + (1 if session.current else 0)
+    where = "Playing now" if ahead == 0 else f"Added to the queue (position {ahead + 1})"
+    extra = f"\n⚠️ Queue limit reached, added {len(added)} of {len(tracks)}." if len(added) < len(tracks) else ""
+    count = f" · {len(added)} songs" if len(added) > 1 else ""
+    loop_note = f"\n🔁 Loop: **{session.loop}**" if session.loop != "off" else ""
+    tts_note = "\n🔇 TTS is paused until the music stops." if guild.id in _tts_sessions else ""
+    await interaction.followup.send(embed=_music_embed(
+        f"🎵 {where}: {label}{count}{extra}{loop_note}{tts_note}\nRequested by {interaction.user.mention}"))
+
+
+@music_group.command(name="skip", description="Skip the current song")
+@discord.app_commands.describe(amount="How many songs to skip (default 1)")
+async def music_skip_slash(interaction: discord.Interaction, amount: discord.app_commands.Range[int, 1, 50] = 1):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    voice = interaction.guild.voice_client
+    if session is None or session.current is None or voice is None:
+        return await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+    title = _music_trim(session.current.get("title"), 70)
+    if amount > 1:   # drop the next (amount-1) songs from the queue; in queue-loop they go to the back
+        skipped = session.queue[: amount - 1]
+        del session.queue[: amount - 1]
+        if session.loop == "queue":
+            session.queue.extend(skipped)
+    session.skip_requested = True
+    voice.stop()
+    await interaction.response.send_message(embed=_music_embed(
+        f"⏭️ Skipped **{title}**" + (f" and {amount - 1} more" if amount > 1 else "") + f"\nBy {interaction.user.mention}"))
+
+
+@music_group.command(name="stop", description="Stop the music, clear the queue and leave the voice channel")
+async def music_stop_slash(interaction: discord.Interaction):
+    if not await _music_guard(interaction):
+        return
+    if not await _music_end_session(interaction.guild):
+        return await interaction.response.send_message("The music player isn't running.", ephemeral=True)
+    tail = "TTS is reading chat again." if interaction.guild.id in _tts_sessions else "I left the voice channel."
+    await interaction.response.send_message(embed=_music_embed(
+        f"⏹️ Stopped the music. {tail}\nBy {interaction.user.mention}"))
+
+
+@music_group.command(name="pause", description="Pause the music")
+async def music_pause_slash(interaction: discord.Interaction):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    voice = interaction.guild.voice_client
+    if session is None or voice is None or not voice.is_playing():
+        return await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+    voice.pause()
+    session.paused_at = time.monotonic()
+    await interaction.response.send_message(embed=_music_embed(f"⏸️ Paused by {interaction.user.mention}"))
+
+
+@music_group.command(name="resume", description="Resume the music")
+async def music_resume_slash(interaction: discord.Interaction):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    voice = interaction.guild.voice_client
+    if session is None or voice is None or not voice.is_paused():
+        return await interaction.response.send_message("The music isn't paused.", ephemeral=True)
+    voice.resume()
+    if session.paused_at:
+        session.paused_total += time.monotonic() - session.paused_at
+        session.paused_at = None
+    await interaction.response.send_message(embed=_music_embed(f"▶️ Resumed by {interaction.user.mention}"))
+
+
+@music_group.command(name="nowplaying", description="Show the song that's playing right now")
+async def music_nowplaying_slash(interaction: discord.Interaction):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    if session is None or session.current is None:
+        return await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+    t = session.current
+    title = _music_trim(t.get("title"), 90)
+    link = t.get("page_url")
+    name = f"[{title}]({link})" if link and str(link).startswith("http") else title
+    dur, elapsed = t.get("duration"), _music_elapsed(session)
+    if dur:
+        pos = min(9, int(elapsed / dur * 10))
+        bar = "▬" * pos + "🔘" + "▬" * (9 - pos)
+        timing = f"`{_music_fmt_duration(elapsed)}` {bar} `{_music_fmt_duration(dur)}`"
+    else:
+        timing = f"`{_music_fmt_duration(elapsed)}` · live / unknown length"
+    requester = f"<@{t['requester']}>" if t.get("requester") else "?"
+    state = "⏸️ Paused" if session.paused_at else "🎵 Playing"
+    channel = interaction.guild.get_channel(session.channel_id)
+    text = (f"{state}: {name}\n{timing}\n\nRequested by {requester}\n"
+            f"Loop: **{session.loop}** · Volume: **{int(session.volume * 100)}%** · "
+            f"Up next: **{len(session.queue)}**" + (f"\nChannel: {channel.mention}" if channel else ""))
+    await interaction.response.send_message(embed=_music_embed(text, title="GALAXY  /  NOW PLAYING"))
+
+
+@music_group.command(name="queue", description="Show the songs coming up")
+@discord.app_commands.describe(page="Page number")
+async def music_queue_slash(interaction: discord.Interaction, page: discord.app_commands.Range[int, 1, 100] = 1):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    if session is None or (session.current is None and not session.queue):
+        return await interaction.response.send_message("The queue is empty. Use `/music play` to add something.", ephemeral=True)
+    per = 10
+    pages = max(1, (len(session.queue) + per - 1) // per)
+    page = min(page, pages)
+    lines = []
+    if session.current:
+        lines.append(f"**Now:** {_music_trim(session.current.get('title'), 70)}")
+    start = (page - 1) * per
+    for i, t in enumerate(session.queue[start:start + per], start=start + 1):
+        lines.append(f"`{i}.` {_music_trim(t.get('title'), 70)}  ·  {_music_fmt_duration(t.get('duration'))}")
+    if not session.queue:
+        lines.append("_Nothing queued after this._")
+    known = sum(t.get("duration") or 0 for t in session.queue)
+    lines.append(f"\n{len(session.queue)} queued · {_music_fmt_duration(known)} known · loop **{session.loop}** · page {page}/{pages}")
+    await interaction.response.send_message(embed=_music_embed("\n".join(lines), title="GALAXY  /  QUEUE"))
+
+
+@music_group.command(name="loop", description="Repeat the current song, the whole queue, or nothing")
+@discord.app_commands.describe(mode="Off (default): each song plays once, then I leave when the queue ends")
+@discord.app_commands.choices(mode=[
+    discord.app_commands.Choice(name="Off (play each song once)", value="off"),
+    discord.app_commands.Choice(name="Song (repeat the current song)", value="track"),
+    discord.app_commands.Choice(name="Queue (repeat everything)", value="queue"),
+])
+async def music_loop_slash(interaction: discord.Interaction, mode: discord.app_commands.Choice[str]):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    if session is None:
+        return await interaction.response.send_message("The music player isn't running.", ephemeral=True)
+    session.loop = mode.value
+    await interaction.response.send_message(embed=_music_embed(f"🔁 Loop set to **{mode.name}** by {interaction.user.mention}"))
+
+
+@music_group.command(name="volume", description="Change the volume")
+@discord.app_commands.describe(percent="1 to 150 (default 50)")
+async def music_volume_slash(interaction: discord.Interaction, percent: discord.app_commands.Range[int, 1, 150]):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    if session is None:
+        return await interaction.response.send_message("The music player isn't running.", ephemeral=True)
+    session.volume = percent / 100
+    if session.source is not None:
+        try:
+            session.source.volume = session.volume
+        except Exception:
+            pass
+    await interaction.response.send_message(embed=_music_embed(f"🔊 Volume set to **{percent}%** by {interaction.user.mention}"))
+
+
+@music_group.command(name="shuffle", description="Shuffle the queue")
+async def music_shuffle_slash(interaction: discord.Interaction):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    if session is None or len(session.queue) < 2:
+        return await interaction.response.send_message("There aren't enough songs in the queue to shuffle.", ephemeral=True)
+    random.shuffle(session.queue)
+    await interaction.response.send_message(embed=_music_embed(f"🔀 Shuffled {len(session.queue)} songs ({interaction.user.mention})"))
+
+
+@music_group.command(name="remove", description="Remove a song from the queue")
+@discord.app_commands.describe(position="Its number in /music queue")
+async def music_remove_slash(interaction: discord.Interaction, position: discord.app_commands.Range[int, 1, 1000]):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    if session is None or position > len(session.queue):
+        return await interaction.response.send_message("There's no song at that position.", ephemeral=True)
+    removed = session.queue.pop(position - 1)
+    await interaction.response.send_message(embed=_music_embed(
+        f"🗑️ Removed **{_music_trim(removed.get('title'), 70)}** ({interaction.user.mention})"))
+
+
+@music_group.command(name="clear", description="Clear the queue (the current song keeps playing)")
+async def music_clear_slash(interaction: discord.Interaction):
+    if not await _music_guard(interaction):
+        return
+    session = _music_sessions.get(interaction.guild_id)
+    if session is None or not session.queue:
+        return await interaction.response.send_message("The queue is already empty.", ephemeral=True)
+    count = len(session.queue)
+    session.queue.clear()
+    await interaction.response.send_message(embed=_music_embed(f"🧹 Cleared {count} songs ({interaction.user.mention})"))
+
+
+bot.tree.add_command(music_group)
 
 
 if not TOKEN:
