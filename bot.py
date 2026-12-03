@@ -17942,31 +17942,49 @@ async def tts_status_slash(interaction: discord.Interaction):
 
 
 
-def _tts_set_my_language(guild_id, user_id, raw):
-    """Shared by slash + prefix. Changes ONLY this person's voice."""
+def _tts_set_my_language(guild_id, user_id, raw, other=None):
+    """Shared by slash + prefix. Changes ONLY one person's voice (yours, or `other` when staff picks someone)."""
+    whose = f"{other.mention}'s" if other else "Your"
+    their = "their" if other else "your"
     key = (raw or "").strip().lower().replace("_", "-")
     if key in ("", "show", "current"):
         mine = _tts_user_lang.get((guild_id, user_id))
         label = TTS_VOICES[mine][3] if mine in TTS_VOICES else "default (English US)"
-        return True, f"🗣️ Your TTS voice is **{label}**. Use `/voices` to see the options."
+        return True, f"🗣️ {whose} TTS voice is **{label}**. Use `/voices` to see the options."
     if key in ("reset", "default", "off", "none"):
         _tts_user_lang_set(guild_id, user_id, None)
-        return True, "🗣️ Your TTS voice is back to the default. This only affected you."
+        return True, f"🗣️ {whose} TTS voice is back to the default. This only affected {'them' if other else 'you'}."
     if key not in TTS_VOICES:
         sample = ", ".join(list(TTS_VOICES.keys())[:12]) + ", …"
         return False, f"Unknown voice `{raw}`. Try: {sample}\nUse `/voices` for the full list."
     _tts_user_lang_set(guild_id, user_id, key)
     return True, (
-        f"🗣️ Your TTS voice is now **{TTS_VOICES[key][3]}** (`{key}`). I'll still read English, just "
-        f"with that accent — and only **your** messages change, nobody else's."
+        f"🗣️ {whose} TTS voice is now **{TTS_VOICES[key][3]}** (`{key}`). I'll still read English, just "
+        f"with that accent — and only **{their}** messages change, nobody else's."
     )
 
 
-@set_group.command(name="voice", description="Change YOUR voice accent (only affects your messages)")
-@discord.app_commands.describe(voice="Language code, e.g. en-us, en-uk, es, fr, ja — or 'reset'")
-async def tts_language_slash(interaction: discord.Interaction, voice: str):
+def _tts_pick_target(interaction, user):
+    """Returns (member, error). Anyone can edit themselves; only staff can pick someone else."""
+    if user is None or user.id == interaction.user.id:
+        return interaction.user, None
+    if not _tts_staff_only(interaction.user):
+        return None, "Only staff can change TTS settings for another person."
+    if user.bot:
+        return None, "Bots don't have TTS settings."
+    return user, None
+
+
+@set_group.command(name="voice", description="Change your voice accent (staff can pick another person)")
+@discord.app_commands.describe(voice="Language code, e.g. en-us, en-uk, es, fr, ja — or 'reset'",
+                               user="Staff only: set it for this person instead of yourself")
+async def tts_language_slash(interaction: discord.Interaction, voice: str, user: discord.Member = None):
     async def _run():
-        return _tts_set_my_language(interaction.guild_id, interaction.user.id, voice)
+        target, err = _tts_pick_target(interaction, user)
+        if err:
+            return False, err
+        return _tts_set_my_language(interaction.guild_id, target.id, voice,
+                                    other=target if target.id != interaction.user.id else None)
     await _tts_slash_safe(interaction, _run())
 
 
@@ -18110,19 +18128,25 @@ async def tts_setup_slash(interaction: discord.Interaction, channel: discord.Tex
     await _tts_slash_safe(interaction, _run())
 
 
-@set_group.command(name="nick", description="Set how your name is spoken (\"Name said …\")")
-@discord.app_commands.describe(name="Spoken name, or leave empty to reset to your display name")
-async def tts_nick_slash(interaction: discord.Interaction, name: str = None):
+@set_group.command(name="nick", description="Set how a name is spoken (\"Name said …\") - staff can pick another person")
+@discord.app_commands.describe(name="Spoken name, or leave empty to reset to the display name",
+                               user="Staff only: set it for this person instead of yourself")
+async def tts_nick_slash(interaction: discord.Interaction, name: str = None, user: discord.Member = None):
     async def _run():
-        key = (interaction.guild_id, interaction.user.id)
+        target, err = _tts_pick_target(interaction, user)
+        if err:
+            return False, err
+        other = target.id != interaction.user.id
         cleaned = (name or "").strip()
         if not cleaned:
-            _tts_nick_set(key[0], key[1], None)
-            return True, "Your spoken name was reset to your display name. (Your Discord name was not changed.)"
+            _tts_nick_set(interaction.guild_id, target.id, None)
+            who = f"{target.mention}'s" if other else "Your"
+            return True, f"{who} spoken name was reset to the display name. (Discord name was not changed.)"
         if len(cleaned) > 32:
             return False, "Keep the spoken name under 32 characters."
-        _tts_nick_set(key[0], key[1], cleaned)
-        return True, f"I'll call you **{cleaned}** when reading your messages. Only the voice uses it; your Discord name stays the same."
+        _tts_nick_set(interaction.guild_id, target.id, cleaned)
+        who = f"{target.mention}" if other else "you"
+        return True, f"I'll call {who} **{cleaned}** when reading messages. Only the voice uses it; the Discord name stays the same."
     await _tts_slash_safe(interaction, _run())
 
 
@@ -18306,16 +18330,22 @@ async def tts_help_slash(interaction: discord.Interaction):
 
 
 # ============================ extra TTS commands ============================
-@set_group.command(name="speed", description="Change how fast YOUR voice talks (0.5 slow - 2.0 fast, 1.0 = normal)")
-@discord.app_commands.describe(rate="0.5 to 2.0. Use 1.0 to go back to normal")
-async def tts_speed_slash(interaction: discord.Interaction, rate: discord.app_commands.Range[float, 0.5, 2.0]):
+@set_group.command(name="speed", description="Change how fast a voice talks (0.5 slow - 2.0 fast) - staff can pick another person")
+@discord.app_commands.describe(rate="0.5 to 2.0. Use 1.0 to go back to normal",
+                               user="Staff only: set it for this person instead of yourself")
+async def tts_speed_slash(interaction: discord.Interaction, rate: discord.app_commands.Range[float, 0.5, 2.0],
+                          user: discord.Member = None):
     async def _run():
+        target, err = _tts_pick_target(interaction, user)
+        if err:
+            return False, err
+        who = f"{target.mention}'s" if target.id != interaction.user.id else "Your"
         r = round(float(rate), 2)
         if abs(r - 1.0) < 0.001:
-            _tts_speed_set(interaction.guild_id, interaction.user.id, None)
-            return True, "⏩ Your voice speed is back to normal (1.0x). This only affects you."
-        _tts_speed_set(interaction.guild_id, interaction.user.id, r)
-        return True, f"⏩ Your voice speed is now **{r}x**. This only affects your messages."
+            _tts_speed_set(interaction.guild_id, target.id, None)
+            return True, f"⏩ {who} voice speed is back to normal (1.0x)."
+        _tts_speed_set(interaction.guild_id, target.id, r)
+        return True, f"⏩ {who} voice speed is now **{r}x**."
     await _tts_slash_safe(interaction, _run())
 
 
@@ -18505,6 +18535,37 @@ async def tts_unban_slash(interaction: discord.Interaction, user: discord.User):
             return False, f"{user.mention} isn't blocked."
         _tts_ban_set(interaction.guild_id, user.id, False)
         return True, f"✅ {user.mention} can use TTS again."
+    await _tts_slash_safe(interaction, _run())
+
+
+@tts_group.command(name="userinfo", description="Staff: see one person's TTS settings")
+@discord.app_commands.describe(user="Whose TTS settings to show")
+async def tts_userinfo_slash(interaction: discord.Interaction, user: discord.Member):
+    async def _run():
+        if not _tts_staff_only(interaction.user):
+            return False, "Only staff can see this."
+        k = (interaction.guild_id, user.id)
+        v = _tts_user_lang.get(k)
+        voice = TTS_VOICES[v][3] if v in TTS_VOICES else "default"
+        nick = _tts_nicks.get(k) or "(display name)"
+        spd = _tts_user_speed.get(k)
+        spd = f"{spd}x" if spd else "1.0x (normal)"
+        blocked = "yes 🚫" if k in _tts_banned else "no"
+        return True, (f"🎙️ **TTS settings for {user.mention}**\n"
+                      f"Voice: **{voice}**\nSpoken name: **{nick}**\nSpeed: **{spd}**\nBlocked: **{blocked}**")
+    await _tts_slash_safe(interaction, _run())
+
+
+@tts_group.command(name="reset", description="Staff: reset one person's voice, spoken name and speed")
+@discord.app_commands.describe(user="Whose personal TTS settings to reset")
+async def tts_reset_slash(interaction: discord.Interaction, user: discord.Member):
+    async def _run():
+        if not _tts_staff_only(interaction.user):
+            return False, "Only staff can do this."
+        _tts_user_lang_set(interaction.guild_id, user.id, None)
+        _tts_nick_set(interaction.guild_id, user.id, None)
+        _tts_speed_set(interaction.guild_id, user.id, None)
+        return True, f"♻️ Reset {user.mention}'s voice, spoken name and speed to defaults."
     await _tts_slash_safe(interaction, _run())
 
 
