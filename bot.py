@@ -595,7 +595,7 @@ async def _global_command_ban(ctx):
 
 
 # TTS slash commands (/join, /leave, /say, /set ..., /debug ..., /tts ...) are only for staff
-# and for members who have this role.
+# (including the Staff Team and Junior Admin roles) and for members who have the TTS role.
 TTS_ACCESS_ROLE_ID = 1550542907893747852
 TTS_SLASH_COMMAND_NAMES = {
     "join", "leave", "skip", "clear", "say", "voices", "channel", "settings",
@@ -607,7 +607,8 @@ def tts_slash_allowed(member) -> bool:
     """Staff (any staff-ladder role, owner, admin, special users) or the TTS role."""
     if member is None or not hasattr(member, "roles"):
         return False
-    if any(r.id == TTS_ACCESS_ROLE_ID for r in member.roles):
+    allowed_role_ids = {TTS_ACCESS_ROLE_ID, STAFF_TEAM_ROLE_ID, ROLE_IDS["junior_admin"]}
+    if any(r.id in allowed_role_ids for r in member.roles):
         return True
     return is_staff_member(member)
 
@@ -17826,7 +17827,8 @@ def _tts_embed(worked, text):
 
 
 def _tts_staff_only(member):
-    return is_staff_member(member) or member.guild_permissions.manage_guild
+    return (is_staff_member(member) or member.guild_permissions.manage_guild
+            or any(r.id == STAFF_TEAM_ROLE_ID for r in member.roles))
 
 
 def _tts_manager_only(member):
