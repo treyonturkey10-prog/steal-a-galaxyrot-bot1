@@ -6028,7 +6028,7 @@ async def perms(ctx):
         2: ["senior_moderator", "head_moderator"],
         3: ["admin"],
         4: ["senior_admin", "junior_admin"],
-        5: ["head_admin", "assistant_staff_manager", "staff_manager", "manager",
+        5: ["head_admin", "assistant_staff_manager", "staff_manager", "server_lead", "manager",
             "assistant_head_manager", "head_manager", "trial_director", "head_director",
             "senior_drc", "drc", "axelle", "dev"],
         6: ["main_founder", "founder", "co_owner"],
