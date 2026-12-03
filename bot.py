@@ -161,6 +161,7 @@ ROLE_IDS = {
     "manager": 1564013035478188173,
     "staff_manager": 1549921109137424446,
     "server_manager": 1575762674858328144,
+    "server_lead": 1577908603421982871,
     "assistant_staff_manager": 1568318227132579942,
     "head_admin": 1568318014955458651,
     "senior_admin": 1568319272554340352,
@@ -181,7 +182,7 @@ PERM_ROLE_IDS = {
     4: {ROLE_IDS["senior_admin"], ROLE_IDS["junior_admin"]},
     5: {
         ROLE_IDS["head_admin"], ROLE_IDS["assistant_staff_manager"],
-        ROLE_IDS["staff_manager"], ROLE_IDS["server_manager"], ROLE_IDS["manager"],
+        ROLE_IDS["staff_manager"], ROLE_IDS["server_manager"], ROLE_IDS["server_lead"], ROLE_IDS["manager"],
         ROLE_IDS["assistant_head_manager"], ROLE_IDS["head_manager"],
         ROLE_IDS["trial_director"], ROLE_IDS["head_director"],
         ROLE_IDS["senior_drc"], ROLE_IDS["drc"], ROLE_IDS["axelle"], ROLE_IDS["dev"],
@@ -2752,9 +2753,9 @@ async def on_guild_role_update(before, after):
 @bot.event
 async def on_member_update(before, after):
     # Log timeout changes made directly in Discord as well as through bot commands.
-    if before.communication_disabled_until != after.communication_disabled_until:
-        if after.communication_disabled_until:
-            detail = f"Timeout applied/changed for {after.mention} until {after.communication_disabled_until}."
+    if before.timed_out_until != after.timed_out_until:
+        if after.timed_out_until:
+            detail = f"Timeout applied/changed for {after.mention} until {after.timed_out_until}."
         else:
             detail = f"Timeout removed from {after.mention}."
         await send_mod_log(after.guild, f"📝 **Discord audit update:** {detail}")
@@ -19619,7 +19620,10 @@ MUSIC_MAX_QUEUE = int(os.getenv("MUSIC_MAX_QUEUE", "500"))
 MUSIC_MAX_PLAYLIST = int(os.getenv("MUSIC_MAX_PLAYLIST", "200"))
 MUSIC_DEFAULT_VOLUME = 0.5
 MUSIC_FFMPEG_BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
-MUSIC_FFMPEG_OPTIONS = "-vn"
+MUSIC_AUDIO_FILTER = (os.getenv("MUSIC_AUDIO_FILTER") or "loudnorm=I=-16:TP=-1.5:LRA=11").strip()
+if MUSIC_AUDIO_FILTER.lower() in ("off", "none", "0", "false"):
+    MUSIC_AUDIO_FILTER = ""   # set MUSIC_AUDIO_FILTER=off on the host to turn the loudness levelling off
+MUSIC_FFMPEG_OPTIONS = "-vn" + (f' -af "{MUSIC_AUDIO_FILTER}"' if MUSIC_AUDIO_FILTER else "")
 MUSIC_FOOTER = "GALAXY  ·  MUSIC"
 MUSIC_IDLE_SECONDS = int(os.getenv("MUSIC_IDLE_SECONDS", "120"))     # leave this long after the queue ends
 MUSIC_EMPTY_SECONDS = int(os.getenv("MUSIC_EMPTY_SECONDS", "180"))   # leave this long after everyone left
@@ -19721,6 +19725,17 @@ def _music_tts_conflict(guild):
         return False
 
 
+def _music_opus_kwargs(voice):
+    """Opus encoder settings for music: full bandwidth, music mode, and as many kbps as the channel allows."""
+    try:
+        kbps = int((getattr(voice.channel, "bitrate", 0) or 96000) // 1000)
+    except Exception:
+        kbps = 96
+    kbps = max(64, min(kbps, 510))
+    return dict(application="audio", bitrate=kbps, fec=True, expected_packet_loss=0.05,
+                bandwidth="full", signal_type="music")
+
+
 def _music_missing_requirements():
     import importlib.util
     missing = []
@@ -19813,7 +19828,7 @@ async def _music_follow_short_link(url):
 # ----------------------------------------------------------------------------- yt-dlp (everything else)
 def _music_ydl_opts():
     opts = {
-        "format": "bestaudio/best",
+        "format": "bestaudio[acodec^=opus]/bestaudio/best",
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
@@ -20149,7 +20164,10 @@ async def _music_player_loop(session):
             session.paused_at = None
             session.paused_total = 0.0
             session.started_at = time.monotonic()
-            voice.play(source, after=_after)
+            try:
+                voice.play(source, after=_after, **_music_opus_kwargs(voice))
+            except TypeError:   # older discord.py without the encoder options
+                voice.play(source, after=_after)
             while not done.is_set():
                 try:
                     await asyncio.wait_for(done.wait(), timeout=15)
