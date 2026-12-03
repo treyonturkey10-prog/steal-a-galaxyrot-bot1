@@ -594,9 +594,41 @@ async def _global_command_ban(ctx):
     return ctx.author.id not in COMMAND_BANNED_USER_IDS
 
 
+# TTS slash commands (/join, /leave, /say, /set ..., /debug ..., /tts ...) are only for staff
+# and for members who have this role.
+TTS_ACCESS_ROLE_ID = 1550542907893747852
+TTS_SLASH_COMMAND_NAMES = {
+    "join", "leave", "skip", "clear", "say", "voices", "channel", "settings",
+    "help", "queue", "replay", "set", "debug", "tts",
+}
+
+
+def tts_slash_allowed(member) -> bool:
+    """Staff (any staff-ladder role, owner, admin, special users) or the TTS role."""
+    if member is None or not hasattr(member, "roles"):
+        return False
+    if any(r.id == TTS_ACCESS_ROLE_ID for r in member.roles):
+        return True
+    return is_staff_member(member)
+
+
 async def _slash_command_ban_check(interaction: discord.Interaction) -> bool:
     # Silent: no reply at all for banned users.
-    return interaction.user.id not in COMMAND_BANNED_USER_IDS
+    if interaction.user.id in COMMAND_BANNED_USER_IDS:
+        return False
+    cmd = interaction.command
+    if cmd is not None:
+        root = getattr(cmd, "root_parent", None) or cmd
+        if root.name in TTS_SLASH_COMMAND_NAMES and not tts_slash_allowed(interaction.user):
+            try:
+                await interaction.response.send_message(
+                    "You need the TTS role or a staff role to use the TTS commands.",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+            return False
+    return True
 
 
 def _install_view_ban():
@@ -626,6 +658,8 @@ bot.tree.interaction_check = _slash_command_ban_check
 @bot.tree.error
 async def _on_app_command_error(interaction: discord.Interaction, error: Exception):
     """Never let a slash command die with 'The application did not respond'."""
+    if isinstance(error, discord.app_commands.CheckFailure):
+        return   # a permission check already answered (or banned users get silence)
     logger.exception("App command error: %s", error)
     msg = f"Command failed: `{type(error).__name__}: {error}`"
     try:
