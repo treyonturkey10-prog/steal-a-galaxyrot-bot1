@@ -14300,30 +14300,80 @@ STAFF_COMMANDS_CHANNEL_ID = 1549959508175101952        # staff commands
 STAFF_ALERTS_CHANNEL_ID = 1549958840198365254          # staff alerts
 APP_STARTED_GREEN = discord.Color.from_rgb(87, 242, 135)
 
+# Each question is (short label shown to managers, full question shown to the applicant).
 STAFF_APP_QUESTIONS = [
-    "What is your Discord username?",
-    "What is your Discord ID?",
-    "What are your strengths as staff?",
-    "What are your weaknesses as staff?",
-    "How active would you be on a scale of 1–10?",
-    "Why should we pick you for staff over others?",
-    "How would you help us grow the server?",
-    "Are you aware that if you leak something staff-only you will be demoted?",
-    "Are you aware that if you get 3 staff strikes you get demoted?",
-    "Are you aware you still must follow server rules, Roblox TOS, and Discord TOS?",
+    ("About you",
+     "How old are you, what's your timezone, and roughly how many hours a week can you realistically "
+     "give to staff duties?"),
+    ("Time in server",
+     "How long have you been in Steal A Galacticrot, and what do you usually do here? "
+     "Tell us how you already contribute to the community."),
+    ("Experience",
+     "What moderation or staff experience do you have (Discord servers, Roblox groups, games)? "
+     "Say what you handled and what you learned. If you have none, say so — honesty is fine."),
+    ("Why staff",
+     "Why do you want to be staff here specifically? Skip the generic answer — "
+     "what do you want to protect or improve in this community?"),
+    ("Scenario: spam & toxicity",
+     "SCENARIO — A member is spamming and insulting others in chat. Other members already asked them "
+     "to stop and it didn't work. Walk us through exactly what you would do, step by step."),
+    ("Scenario: friend breaks rules",
+     "SCENARIO — Your close friend breaks a server rule right in front of you and begs you to let it slide. "
+     "What do you do?"),
+    ("Scenario: public argument",
+     "SCENARIO — You punish a member and they start arguing in public chat, calling you unfair while "
+     "everyone watches. How do you handle it?"),
+    ("Scenario: staff abuse report",
+     "SCENARIO — A member DMs you saying another staff member abused their power. You have no proof yet. "
+     "What do you do?"),
+    ("Scenario: raid",
+     "SCENARIO — A raid starts: a dozen new accounts flood chat with invite links and nobody senior is "
+     "online. What are your first three moves?"),
+    ("Weakness & growth",
+     "Name one real weakness you have and what you're doing to improve it. Then tell us about one mistake "
+     "you've made in a community and what it taught you."),
+    ("Your idea",
+     "Give one concrete idea to help the server grow or stay active (an event, a system, a change) "
+     "and how you would help make it happen."),
+    ("Agreement",
+     "Do you understand and agree that: leaking staff-only information gets you demoted, 3 active staff "
+     "strikes get you demoted, you must follow server rules, Roblox TOS and Discord TOS, you will tell the "
+     "Manager Team if you'll be inactive, and Trial Moderators are supervised and can be removed at any time?\n\n"
+     "Type **I agree** and add anything else we should know."),
 ]
 
 HELPER_APP_QUESTIONS = [
-    "What is your Discord username?",
-    "What is your Discord ID?",
-    "What are your strengths as a Helper?",
-    "What are your weaknesses as a Helper?",
-    "How active would you be on a scale of 1–10?",
-    "Why should we pick you for Helper over others?",
-    "How would you help new members and grow the community?",
-    "Are you aware Helpers do not warn, timeout, kick, or ban — only staff does that?",
-    "Are you aware you must still follow server rules, Roblox TOS, and Discord TOS?",
-    "Anything else we should know?",
+    ("About you",
+     "How old are you, what's your timezone, and what hours are you usually online?"),
+    ("Game knowledge",
+     "Explain to a brand-new player how to get started in Steal A Galacticrot, as if you were helping "
+     "them in chat right now (4–6 sentences)."),
+    ("Why Helper",
+     "Why do you want to be a Helper here? Skip the generic answer — what do you enjoy about helping people?"),
+    ("Experience",
+     "Have you helped or supported people in a community before (Discord, Roblox, games)? What did you do? "
+     "If not, tell us how you already help people here."),
+    ("Scenario: repeat question",
+     "SCENARIO — The same question has been asked in chat five times today and a member asks it again. "
+     "How do you answer?"),
+    ("Scenario: rule break",
+     "SCENARIO — You see someone breaking a server rule. Helpers can't warn, timeout, kick or ban. "
+     "What exactly do you do?"),
+    ("Scenario: left out",
+     "SCENARIO — A new member tells you they feel left out and that some people keep picking on them. "
+     "How do you help?"),
+    ("Scenario: begging",
+     "SCENARIO — A member keeps begging you for free items, roles or a promotion because \"you're a Helper\". "
+     "How do you respond?"),
+    ("Your idea",
+     "Share one idea to make new members feel welcome or to keep chat active, and how you would help "
+     "make it happen."),
+    ("Strengths & weakness",
+     "What are your strongest traits for this role, and what's one real weakness you're working on?"),
+    ("Agreement",
+     "Do you understand that Helpers are not moderators and cannot warn, timeout, kick or ban, that you must "
+     "follow server rules, Roblox TOS and Discord TOS, and that you can be removed if you're inactive or "
+     "misuse the role?\n\nType **I agree** and add anything else we should know."),
 ]
 
 db.execute("""CREATE TABLE IF NOT EXISTS applications (
@@ -14430,12 +14480,16 @@ def _app_cooldown_until(guild_id, user_id, app_type):
 
 def _add_answer_fields(embed, answers):
     """Add answers as fields, trimmed so the embed stays under Discord's 6000-char cap.
+    The per-answer size adapts to how many questions there are.
     Returns True if anything was trimmed (caller should attach the full text file)."""
+    names_len = sum(min(len(str(n)), 256) for n in answers)
+    budget = max(0, 4300 - names_len)
+    limit = max(120, min(APP_EMBED_ANSWER_LIMIT, budget // max(1, len(answers))))
     trimmed = False
     for name, value in answers.items():
         text = discord.utils.escape_mentions(str(value))
-        if len(text) > APP_EMBED_ANSWER_LIMIT:
-            text = text[:APP_EMBED_ANSWER_LIMIT].rstrip() + "…"
+        if len(text) > limit:
+            text = text[:limit].rstrip() + "…"
             trimmed = True
         embed.add_field(name=str(name)[:256], value=text or "—", inline=False)
     return trimmed
@@ -14475,54 +14529,58 @@ def _app_can_review(member):
 
 def build_staff_app_panel_embed():
     embed = discord.Embed(
-        title="Staff Applications",
+        title="🛡️  Staff Applications",
         description=(
-            "Applications are open for members seeking to join the "
-            "**Steal A Galacticrot** staff team.\n\n"
-            "Staff uphold server standards, moderate fairly, and set an example "
-            "for the community. Apply only if you are prepared to meet that standard."
+            "Want a real say in how **Steal A Galacticrot** is run?\n"
+            "We're recruiting dependable members to join the staff team as **Trial Moderators**.\n\n"
+            "Staff keep the community safe, fair and fun — and the people who do it well move up."
         ),
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
     )
     embed.add_field(
-        name="Role on acceptance",
-        value="**Trial Moderator** — you join the staff team under supervision.",
-        inline=False,
-    )
-    embed.add_field(
-        name="Requirements",
+        name="🎁  What you get",
         value=(
-            "• Consistent activity in the server\n"
-            "• Strong understanding of the rules and Discord Terms of Service\n"
-            "• Fair, calm judgment under pressure\n"
-            "• Reliable availability for moderation"
+            "• **Trial Moderator** and **Staff Team** roles\n"
+            "• Access to the staff guidelines, commands and alerts channels\n"
+            "• Moderation tools, plus guidance from the Manager Team while you're on trial\n"
+            f"• A fair strike system — strikes expire after **{STAFF_STRIKE_EXPIRE_DAYS} days**"
         ),
         inline=False,
     )
     embed.add_field(
-        name="How to apply",
+        name="📈  Growth path",
         value=(
-            "1. Press **Apply** below\n"
-            "2. Open your DMs with the bot\n"
-            "3. Answer each question in order\n"
-            "4. Wait for a decision — you will be notified by DM"
+            "Trial Moderator → Moderator → Senior Moderator → Head Moderator → Admin and beyond.\n"
+            "Reliable, high-quality work gets noticed."
         ),
         inline=False,
     )
     embed.add_field(
-        name="If denied",
+        name="✅  What we look for",
         value=(
-            "You will **not** join the staff team. "
-            f"You may reapply after **{APP_DENY_COOLDOWN_DAYS} days**."
+            "• Consistent activity and a good reputation in the server\n"
+            "• Solid knowledge of the rules and Discord's Terms of Service\n"
+            "• Calm, fair judgment under pressure\n"
+            "• Honesty, maturity and teamwork"
         ),
         inline=False,
     )
     embed.add_field(
-        name="Important",
+        name="📝  How it works",
         value=(
-            "Incomplete, low-effort, or dishonest applications are declined. "
-            "Manager Team reviews all submissions."
+            f"1. Press **Apply** — the bot DMs you **{len(STAFF_APP_QUESTIONS)}** questions "
+            "(about 10–15 minutes, including real scenarios)\n"
+            "2. Review your answers, then submit\n"
+            "3. The Manager Team reviews it and you get the decision by DM"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="⚠️  Before you apply",
+        value=(
+            "Be honest and detailed. Copy-pasted, rushed or low-effort applications are denied. "
+            f"If denied, you can reapply after **{APP_DENY_COOLDOWN_DAYS} days**."
         ),
         inline=False,
     )
@@ -14532,68 +14590,65 @@ def build_staff_app_panel_embed():
 
 def build_helper_app_panel_embed():
     embed = discord.Embed(
-        title="Helper Applications",
+        title="🤝  Helper Applications",
         description=(
-            "Applications are open for the **Helper** role.\n\n"
-            "Helpers support the community by guiding members and assisting daily activity. "
-            "This is **not** a moderation position. Helpers do not warn, timeout, kick, or ban."
+            "Love helping people? Become a **Helper** and be the friendly face that makes "
+            "**Steal A Galacticrot** feel like home.\n\n"
+            "This is **not** a moderation position — Helpers guide and support; they don't "
+            "warn, timeout, kick or ban."
         ),
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
     )
     embed.add_field(
-        name="Roles on acceptance",
-        value="**Helper** and **Staff Team**.",
-        inline=False,
-    )
-    embed.add_field(
-        name="Responsibilities",
+        name="🎁  What you get",
         value=(
-            "• Welcome and assist new members\n"
-            "• Answer common questions and direct members to the correct channels\n"
-            "• Report rule violations to staff when necessary\n"
-            "• Support events and community activity when asked"
+            "• **Helper** and **Staff Team** roles\n"
+            "• Access to the staff guidelines, commands and alerts channels\n"
+            "• A real role in how new members experience the server\n"
+            "• A place on the team where reliable work gets noticed"
         ),
         inline=False,
     )
     embed.add_field(
-        name="Requirements",
+        name="🧭  What Helpers do",
         value=(
-            "• Patient, clear communication\n"
-            "• Solid knowledge of the server layout and rules\n"
+            "• Welcome new members and point them to the right channels\n"
+            "• Answer common questions about the game and the server\n"
+            "• Report rule-breaking to staff instead of handling it yourself\n"
+            "• Help keep chat friendly and active, and support events"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="✅  What we look for",
+        value=(
+            "• Patient, clear and friendly communication\n"
+            "• Good knowledge of the game, the rules and the server layout\n"
             "• Consistent presence in the community"
         ),
         inline=False,
     )
     embed.add_field(
-        name="How to apply",
+        name="📝  How it works",
         value=(
-            "1. Press **Apply** below\n"
-            "2. Open your DMs with the bot\n"
-            "3. Answer each question in order\n"
-            "4. Wait for a decision — you will be notified by DM"
+            f"1. Press **Apply** — the bot DMs you **{len(HELPER_APP_QUESTIONS)}** questions "
+            "(about 10 minutes, including real scenarios)\n"
+            "2. Review your answers, then submit\n"
+            "3. The Manager Team reviews it and you get the decision by DM"
         ),
         inline=False,
     )
     embed.add_field(
-        name="If denied",
+        name="⚠️  Before you apply",
         value=(
-            "You will **not** join the helper or staff team. "
-            f"You may reapply after **{APP_DENY_COOLDOWN_DAYS} days**."
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="Important",
-        value=(
-            "Incomplete or low-effort applications are declined. "
-            "Answer honestly. Manager Team reviews all submissions."
+            "Answer honestly and in detail. Rushed or low-effort applications are denied. "
+            f"If denied, you can reapply after **{APP_DENY_COOLDOWN_DAYS} days**."
         ),
         inline=False,
     )
     embed.set_footer(text="Steal A Galacticrot  ·  Role Management")
     return embed
-
 
 
 def build_app_panel(kind, guild):
@@ -14646,13 +14701,13 @@ async def _dm_app_question(user, session):
     if idx >= total:
         return await _send_app_review(user, session)
 
-    q = questions[idx]
+    short, q = questions[idx]
     label = "Staff Application" if session["app_type"] == "staff" else "Helper Application"
     filled = round((idx + 1) / total * 10)
     bar = "▰" * filled + "▱" * (10 - filled)
     embed = discord.Embed(
         title=label,
-        description=f"`{bar}`  **Question {idx + 1} of {total}**\n\n**{q}**",
+        description=f"`{bar}`  **Question {idx + 1} of {total}**\n\n**{short}**\n{q}",
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
     )
@@ -14680,11 +14735,10 @@ async def _send_app_review(user, session):
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
     )
-    for i, (q, a) in enumerate(zip(session["questions"], session["answers"]), start=1):
-        q_short = q if len(q) <= 200 else q[:197] + "..."
+    for i, ((q_short, _full), a) in enumerate(zip(session["questions"], session["answers"]), start=1):
         a_text = discord.utils.escape_mentions(a)
-        if len(a_text) > 300:
-            a_text = a_text[:300].rstrip() + "…"
+        if len(a_text) > 250:
+            a_text = a_text[:250].rstrip() + "…"
         embed.add_field(name=f"{i}. {q_short}", value=a_text or "—", inline=False)
     embed.set_footer(text="Steal A Galacticrot  ·  Role Management")
     view = AppConfirmView(user.id)
@@ -14779,7 +14833,7 @@ async def _finish_app_session(user, session):
     answers = {}
     questions = session["questions"]
     for i, ans in enumerate(session["answers"]):
-        label = questions[i] if i < len(questions) else f"Q{i + 1}"
+        label = questions[i][0] if i < len(questions) else f"Q{i + 1}"
         # Keep field names short for embeds
         short = label if len(label) <= 250 else label[:247] + "..."
         answers[f"{i + 1}. {short}"] = ans
@@ -14889,8 +14943,11 @@ def _app_start_dm_embed(app_type: str):
         title="Staff Application" if app_type == "staff" else "Helper Application",
         description=(
             f"Your application has started.\n\n"
-            f"You will receive **{total}** questions. Reply to each one in this DM.\n"
-            f"Type `cancel` at any time to withdraw."
+            f"You'll answer **{total}** questions in this DM — take your time and write in full sentences. "
+            f"Honest, detailed answers get accepted far more often than quick ones.\n\n"
+            f"• Each answer can be up to {APP_MAX_ANSWER_LENGTH} characters\n"
+            f"• You'll review everything before it's submitted\n"
+            f"• Type `cancel` at any time to withdraw"
         ),
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
