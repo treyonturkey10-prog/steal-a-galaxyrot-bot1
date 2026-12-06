@@ -6705,6 +6705,44 @@ async def unmute(ctx, member: FlexibleMember):
     await send_mod_log(ctx.guild, f"🔊 **Timeout removed**\nUser: {member} (`{member.id}`)\nModerator: {ctx.author} (`{ctx.author.id}`)")
 
 
+# ---------------------------------------------------------------------------
+# VC LOCKS: while a +vcmute / +vcdeafen is active, the bot re-applies it if anyone
+# (the user, another mod, a Discord right-click) removes it, or if the user leaves
+# and rejoins VC. It only stops when +vcunmute / +vcundeafen is used or the timer ends.
+# Stored in the database so a bot restart doesn't lose it.
+# ---------------------------------------------------------------------------
+db.execute("""CREATE TABLE IF NOT EXISTS vc_locks (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    expires_at REAL,
+    PRIMARY KEY (guild_id, user_id, kind)
+)""")
+db.commit()
+
+
+def vc_lock_set(guild_id, user_id, kind, seconds=None):
+    expires = (time.time() + seconds) if seconds else None
+    db.execute(
+        "INSERT OR REPLACE INTO vc_locks (guild_id, user_id, kind, expires_at) VALUES (?, ?, ?, ?)",
+        (guild_id, user_id, kind, expires),
+    )
+    db.commit()
+
+
+def vc_lock_clear(guild_id, user_id, kind):
+    db.execute("DELETE FROM vc_locks WHERE guild_id=? AND user_id=? AND kind=?", (guild_id, user_id, kind))
+    db.commit()
+
+
+def vc_lock_get(guild_id, user_id):
+    """{'mute': expires_at|None, 'deafen': expires_at|None} for active locks."""
+    rows = db.execute(
+        "SELECT kind, expires_at FROM vc_locks WHERE guild_id=? AND user_id=?", (guild_id, user_id)
+    ).fetchall()
+    return {k: e for k, e in rows}
+
+
 async def _schedule_vc_lift(guild, user_id, kind, seconds, moderator):
     """After `seconds`, clear server mute or deafen on the member."""
     key = (guild.id, user_id, kind)
@@ -6721,6 +6759,7 @@ async def _schedule_vc_lift(guild, user_id, kind, seconds, moderator):
                     member = await guild.fetch_member(user_id)
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                     return
+            vc_lock_clear(guild.id, user_id, kind)
             kwargs = {"mute": False} if kind == "mute" else {"deafen": False}
             await member.edit(**kwargs, reason="Temporary VC restriction expired")
             label = "unmute" if kind == "mute" else "undeafen"
@@ -6765,6 +6804,7 @@ async def vcmute(ctx, member: FlexibleMember = None, duration: str = None, *, re
         logger.exception("vcmute failed for %s", member.id)
         return await ctx.send("Discord couldn’t apply the VC mute. Are they in the server?")
 
+    vc_lock_set(ctx.guild.id, member.id, "mute", seconds)
     if seconds:
         await _schedule_vc_lift(ctx.guild, member.id, "mute", seconds, str(ctx.author))
         label = format_duration_label(seconds)
@@ -6808,6 +6848,7 @@ async def vcunmute(ctx, member: FlexibleMember = None):
     old = temp_vc_tasks.pop(key, None)
     if old and not old.done():
         old.cancel()
+    vc_lock_clear(ctx.guild.id, member.id, "mute")
     try:
         await member.edit(mute=False, reason=f"VC unmute by {ctx.author}")
     except discord.Forbidden:
@@ -6859,6 +6900,7 @@ async def vcdeafen(ctx, member: FlexibleMember = None, duration: str = None, *, 
         logger.exception("vcdeafen failed for %s", member.id)
         return await ctx.send("Discord couldn’t apply the VC deafen. Are they in the server?")
 
+    vc_lock_set(ctx.guild.id, member.id, "deafen", seconds)
     if seconds:
         await _schedule_vc_lift(ctx.guild, member.id, "deafen", seconds, str(ctx.author))
         label = format_duration_label(seconds)
@@ -6902,6 +6944,7 @@ async def vcundeafen(ctx, member: FlexibleMember = None):
     old = temp_vc_tasks.pop(key, None)
     if old and not old.done():
         old.cancel()
+    vc_lock_clear(ctx.guild.id, member.id, "deafen")
     try:
         await member.edit(deafen=False, reason=f"VC undeafen by {ctx.author}")
     except discord.Forbidden:
@@ -6926,6 +6969,53 @@ async def vcundeafen(ctx, member: FlexibleMember = None):
         f"🔊 **VC undeafen**\nUser: {member} (`{member.id}`)\nModerator: {ctx.author} (`{ctx.author.id}`)",
     )
 
+
+
+async def _vc_lock_listener(member, before, after):
+    """Re-apply server mute/deafen if someone removed it while the lock is active."""
+    try:
+        if member.bot or after.channel is None:
+            return
+        locks = vc_lock_get(member.guild.id, member.id)
+        if not locks:
+            return
+        now = time.time()
+        edit = {}
+        for kind, expires in locks.items():
+            if expires is not None and now >= expires:
+                # Timer ran out (e.g. bot was offline) -> release it.
+                vc_lock_clear(member.guild.id, member.id, kind)
+                if kind == "mute" and after.mute:
+                    edit["mute"] = False
+                if kind == "deafen" and after.deaf:
+                    edit["deafen"] = False
+                continue
+            if kind == "mute" and not after.mute:
+                edit["mute"] = True
+            elif kind == "deafen" and not after.deaf:
+                edit["deafen"] = True
+        if edit:
+            await member.edit(**edit, reason="VC lock active - re-applying (use the unmute/undeafen command to remove)")
+    except (discord.Forbidden, discord.NotFound):
+        pass
+    except discord.HTTPException:
+        logger.exception("vc lock re-apply failed for %s", member.id)
+
+
+bot.add_listener(_vc_lock_listener, "on_voice_state_update")
+
+
+async def _vc_lock_resume_timers():
+    """After a restart, re-create the auto-lift timers for timed VC locks."""
+    rows = db.execute("SELECT guild_id, user_id, kind, expires_at FROM vc_locks WHERE expires_at IS NOT NULL").fetchall()
+    for gid, uid, kind, expires in rows:
+        guild = bot.get_guild(gid)
+        if guild is None or (gid, uid, kind) in temp_vc_tasks:
+            continue
+        await _schedule_vc_lift(guild, uid, kind, max(1, expires - time.time()), "bot restart")
+
+
+bot.add_listener(_vc_lock_resume_timers, "on_ready")
 
 @bot.command()
 @require_ban()
