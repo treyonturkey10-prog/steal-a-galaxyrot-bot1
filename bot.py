@@ -14281,6 +14281,9 @@ async def color_cmd(ctx, hex_code: str):
 #    staff accept  → Trial Moderator
 #    helper accept → Helper + Staff Team
 #  Accepted / denied copies go to their channels; applicant is DMed
+#  /appstatus type state       Perm 5+ opens/closes applications (panel updates live)
+#  Panels show Open/Closed + pending count; "My status" button; 7-day deny cooldown
+#  Applicants review answers (Submit / Restart / Cancel) before it reaches managers
 # #############################################################################
 
 APP_PANEL_CHANNEL_ID = 1560359411632050237
@@ -14291,6 +14294,11 @@ APP_TICKET_CATEGORY_ID = 1576514311998808146  # 'Open ticket with user' channels
 MANAGER_TEAM_ROLE_ID = STAFF_APP_PING_ROLE_ID  # 1568324149791694878 — accept/deny + ping
 STAFF_TEAM_ROLE_ID = 1549922770320629903
 HELPER_ROLE_ID = ROLE_IDS["helper"]
+# Channels accepted applicants (staff + helper) are told to go to
+STAFF_GUIDELINES_APP_CHANNEL_ID = 1549959014786269244  # staff guidelines
+STAFF_COMMANDS_CHANNEL_ID = 1549959508175101952        # staff commands
+STAFF_ALERTS_CHANNEL_ID = 1549958840198365254          # staff alerts
+APP_STARTED_GREEN = discord.Color.from_rgb(87, 242, 135)
 
 STAFF_APP_QUESTIONS = [
     "What is your Discord username?",
@@ -14337,6 +14345,108 @@ db.commit()
 
 # In-progress DM questionnaires: user_id -> state dict
 _active_app_sessions = {}
+
+APP_DENY_COOLDOWN_DAYS = 7              # denied applicants must wait this long to reapply
+APP_SESSION_TIMEOUT_SECONDS = 30 * 60   # DM questionnaire expires after this much silence
+APP_MAX_ANSWER_LENGTH = 1000
+APP_EMBED_ANSWER_LIMIT = 350            # per-answer preview size inside review embeds (6000 char embed cap)
+
+db.execute("""CREATE TABLE IF NOT EXISTS app_settings (
+    guild_id INTEGER NOT NULL,
+    app_type TEXT NOT NULL,
+    is_open INTEGER NOT NULL DEFAULT 1,
+    panel_channel_id INTEGER,
+    panel_message_id INTEGER,
+    PRIMARY KEY (guild_id, app_type)
+)""")
+db.commit()
+
+
+def _app_label(app_type):
+    return "Staff Application" if app_type == "staff" else "Helper Application"
+
+
+def _app_is_open(guild_id, app_type):
+    row = db.execute(
+        "SELECT is_open FROM app_settings WHERE guild_id=? AND app_type=?", (guild_id, app_type)
+    ).fetchone()
+    return True if row is None else bool(row[0])
+
+
+def _app_set_open(guild_id, app_type, is_open):
+    db.execute(
+        "INSERT INTO app_settings(guild_id, app_type, is_open) VALUES(?,?,?) "
+        "ON CONFLICT(guild_id, app_type) DO UPDATE SET is_open=excluded.is_open",
+        (guild_id, app_type, 1 if is_open else 0),
+    )
+    db.commit()
+
+
+def _app_set_panel(guild_id, app_type, channel_id, message_id):
+    db.execute(
+        "INSERT INTO app_settings(guild_id, app_type, panel_channel_id, panel_message_id) VALUES(?,?,?,?) "
+        "ON CONFLICT(guild_id, app_type) DO UPDATE SET "
+        "panel_channel_id=excluded.panel_channel_id, panel_message_id=excluded.panel_message_id",
+        (guild_id, app_type, channel_id, message_id),
+    )
+    db.commit()
+
+
+def _app_pending_count(guild_id, app_type):
+    return db.execute(
+        "SELECT COUNT(*) FROM applications WHERE guild_id=? AND app_type=? AND status='pending'",
+        (guild_id, app_type),
+    ).fetchone()[0]
+
+
+def _app_queue_position(guild_id, app_type, app_id):
+    return db.execute(
+        "SELECT COUNT(*) FROM applications WHERE guild_id=? AND app_type=? AND status='pending' AND id<=?",
+        (guild_id, app_type, app_id),
+    ).fetchone()[0]
+
+
+def _app_db_time(text):
+    """sqlite CURRENT_TIMESTAMP text -> unix seconds (or None)."""
+    try:
+        return int(datetime.strptime(str(text), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def _app_cooldown_until(guild_id, user_id, app_type):
+    """Unix time when a denied applicant may reapply, or None if they can apply now."""
+    row = db.execute(
+        "SELECT reviewed_at FROM applications WHERE guild_id=? AND user_id=? AND app_type=? "
+        "AND status='denied' ORDER BY id DESC LIMIT 1",
+        (guild_id, user_id, app_type),
+    ).fetchone()
+    denied_at = _app_db_time(row[0]) if row else None
+    if denied_at is None:
+        return None
+    until = denied_at + APP_DENY_COOLDOWN_DAYS * 86400
+    return until if until > time.time() else None
+
+
+def _add_answer_fields(embed, answers):
+    """Add answers as fields, trimmed so the embed stays under Discord's 6000-char cap.
+    Returns True if anything was trimmed (caller should attach the full text file)."""
+    trimmed = False
+    for name, value in answers.items():
+        text = discord.utils.escape_mentions(str(value))
+        if len(text) > APP_EMBED_ANSWER_LIMIT:
+            text = text[:APP_EMBED_ANSWER_LIMIT].rstrip() + "…"
+            trimmed = True
+        embed.add_field(name=str(name)[:256], value=text or "—", inline=False)
+    return trimmed
+
+
+def _app_answers_file(app_id, answers):
+    from io import BytesIO
+    lines = [f"Application #{app_id}", ""]
+    for name, value in answers.items():
+        lines += [str(name), str(value), ""]
+    return discord.File(BytesIO("\n".join(lines).encode("utf-8")), filename=f"application-{app_id}.txt")
 
 
 def _app_can_post_panel(member):
@@ -14404,7 +14514,7 @@ def build_staff_app_panel_embed():
         name="If denied",
         value=(
             "You will **not** join the staff team. "
-            "You may reapply at a later date if circumstances change."
+            f"You may reapply after **{APP_DENY_COOLDOWN_DAYS} days**."
         ),
         inline=False,
     )
@@ -14469,7 +14579,7 @@ def build_helper_app_panel_embed():
         name="If denied",
         value=(
             "You will **not** join the helper or staff team. "
-            "You may reapply at a later date if circumstances change."
+            f"You may reapply after **{APP_DENY_COOLDOWN_DAYS} days**."
         ),
         inline=False,
     )
@@ -14486,6 +14596,44 @@ def build_helper_app_panel_embed():
 
 
 
+def build_app_panel(kind, guild):
+    """Panel embed + view with a live Open/Closed status and pending count."""
+    embed = build_staff_app_panel_embed() if kind == "staff" else build_helper_app_panel_embed()
+    is_open = _app_is_open(guild.id, kind)
+    pending = _app_pending_count(guild.id, kind)
+    status = (
+        "🟢 **Open** — applications are being accepted"
+        if is_open else
+        "🔴 **Closed** — not accepting applications right now"
+    )
+    embed.insert_field_at(0, name="Status", value=f"{status}\n📥 **{pending}** awaiting review", inline=False)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    view_cls = StaffAppPanelView if kind == "staff" else HelperAppPanelView
+    return embed, view_cls(closed=not is_open)
+
+
+async def _refresh_app_panel(guild, kind):
+    """Re-render the posted panel so its status / pending count stay current."""
+    row = db.execute(
+        "SELECT panel_channel_id, panel_message_id FROM app_settings WHERE guild_id=? AND app_type=?",
+        (guild.id, kind),
+    ).fetchone()
+    if not row or not row[0] or not row[1]:
+        return
+    try:
+        channel = await fetch_guild_text_channel(guild, row[0])
+        if channel is None:
+            return
+        msg = await channel.fetch_message(row[1])
+        embed, view = build_app_panel(kind, guild)
+        await msg.edit(embed=embed, view=view)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        pass
+    except Exception:
+        logger.exception("Could not refresh %s application panel", kind)
+
+
 def _app_questions(app_type):
     return STAFF_APP_QUESTIONS if app_type == "staff" else HELPER_APP_QUESTIONS
 
@@ -14496,13 +14644,15 @@ async def _dm_app_question(user, session):
     idx = session["index"]
     total = len(questions)
     if idx >= total:
-        return await _finish_app_session(user, session)
+        return await _send_app_review(user, session)
 
     q = questions[idx]
     label = "Staff Application" if session["app_type"] == "staff" else "Helper Application"
+    filled = round((idx + 1) / total * 10)
+    bar = "▰" * filled + "▱" * (10 - filled)
     embed = discord.Embed(
         title=label,
-        description=f"**Question {idx + 1} of {total}**\n\n{q}",
+        description=f"`{bar}`  **Question {idx + 1} of {total}**\n\n**{q}**",
         color=GALAXY_ACCENT,
         timestamp=discord.utils.utcnow(),
     )
@@ -14513,6 +14663,106 @@ async def _dm_app_question(user, session):
     except (discord.Forbidden, discord.HTTPException):
         _active_app_sessions.pop(user.id, None)
         return False
+
+
+async def _send_app_review(user, session):
+    """Show the applicant their answers with Submit / Restart / Cancel before anything is posted."""
+    session["stage"] = "review"
+    session["last_activity"] = time.time()
+    embed = discord.Embed(
+        title=f"Review your {_app_label(session['app_type'])}",
+        description=(
+            "Check your answers below.\n"
+            "✅ **Submit** sends it to the Manager Team\n"
+            "🔄 **Restart** lets you answer everything again\n"
+            "✖️ **Cancel** withdraws it"
+        ),
+        color=GALAXY_ACCENT,
+        timestamp=discord.utils.utcnow(),
+    )
+    for i, (q, a) in enumerate(zip(session["questions"], session["answers"]), start=1):
+        q_short = q if len(q) <= 200 else q[:197] + "..."
+        a_text = discord.utils.escape_mentions(a)
+        if len(a_text) > 300:
+            a_text = a_text[:300].rstrip() + "…"
+        embed.add_field(name=f"{i}. {q_short}", value=a_text or "—", inline=False)
+    embed.set_footer(text="Steal A Galacticrot  ·  Role Management")
+    view = AppConfirmView(user.id)
+    try:
+        view.message = await user.send(embed=embed, view=view)
+    except (discord.Forbidden, discord.HTTPException):
+        _active_app_sessions.pop(user.id, None)
+        return False
+    session["review_view"] = view
+    return True
+
+
+class AppConfirmView(discord.ui.View):
+    """DM buttons shown after the last question."""
+
+    def __init__(self, user_id):
+        super().__init__(timeout=APP_SESSION_TIMEOUT_SECONDS)
+        self.user_id = user_id
+        self.message = None
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("This isn’t your application.", ephemeral=True)
+            return False
+        return True
+
+    def _session(self):
+        sess = _active_app_sessions.get(self.user_id)
+        return sess if sess and sess.get("stage") == "review" else None
+
+    async def _lock(self, interaction):
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(view=self)
+        self.stop()
+
+    @discord.ui.button(label="Submit", emoji="✅", style=discord.ButtonStyle.success)
+    async def submit_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        session = self._session()
+        await self._lock(interaction)
+        if session is None:
+            return await interaction.followup.send("This application is no longer active.", ephemeral=True)
+        await _finish_app_session(interaction.user, session)
+
+    @discord.ui.button(label="Restart", emoji="🔄", style=discord.ButtonStyle.secondary)
+    async def restart_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        session = self._session()
+        await self._lock(interaction)
+        if session is None:
+            return await interaction.followup.send("This application is no longer active.", ephemeral=True)
+        session["answers"] = []
+        session["index"] = 0
+        session["stage"] = "questions"
+        session["last_activity"] = time.time()
+        await _dm_app_question(interaction.user, session)
+
+    @discord.ui.button(label="Cancel", emoji="✖️", style=discord.ButtonStyle.danger)
+    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        _active_app_sessions.pop(self.user_id, None)
+        await self._lock(interaction)
+        await interaction.followup.send(embed=build_galaxy_embed(
+            "Application cancelled. You can start again from the panel anytime.",
+            title="Application",
+            color=WARN_COLOR,
+            footer="Steal A Galacticrot  ·  Role Management",
+        ))
+
+    async def on_timeout(self):
+        sess = _active_app_sessions.get(self.user_id)
+        if sess is not None and sess.get("review_view") is self:
+            _active_app_sessions.pop(self.user_id, None)
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
 
 
 async def _finish_app_session(user, session):
@@ -14566,12 +14816,12 @@ async def _finish_app_session(user, session):
         embed.set_thumbnail(url=user.display_avatar.url)
     except Exception:
         pass
-    for name, value in answers.items():
-        embed.add_field(
-            name=name[:256],
-            value=discord.utils.escape_mentions(str(value))[:1024] or "—",
-            inline=False,
-        )
+    _trimmed = _add_answer_fields(embed, answers)
+    _prev = db.execute(
+        "SELECT status, COUNT(*) FROM applications WHERE guild_id=? AND user_id=? AND id<>? GROUP BY status",
+        (guild.id, user.id, app_id),
+    ).fetchall()
+    _prev_txt = " · ".join(f"{n} {st}" for st, n in _prev) or "none"
     _m = guild.get_member(user.id)
     _joined = (
         f"<t:{int(_m.joined_at.timestamp())}:R>" if _m is not None and _m.joined_at else "unknown"
@@ -14583,6 +14833,8 @@ async def _finish_app_session(user, session):
             f"Username: `{user.name}`\n"
             f"User: <@{user.id}>\n"
             f"Joined guild: {_joined}\n"
+            f"Account created: <t:{int(user.created_at.timestamp())}:R>\n"
+            f"Previous applications: {_prev_txt}\n"
             f"Submitted: <t:{int(time.time())}:R>"
         ),
         inline=False,
@@ -14600,6 +14852,7 @@ async def _finish_app_session(user, session):
             embed=embed,
             view=ApplicationReviewView(),
             allowed_mentions=allowed,
+            **({"file": _app_answers_file(app_id, answers)} if _trimmed else {}),
         )
     except (discord.Forbidden, discord.HTTPException):
         logger.exception("Failed to post application #%s to pending", app_id)
@@ -14614,10 +14867,12 @@ async def _finish_app_session(user, session):
 
     db.execute("UPDATE applications SET message_id=? WHERE id=?", (msg.id, app_id))
     db.commit()
+    asyncio.create_task(_refresh_app_panel(guild, app_type))
 
     try:
         await user.send(embed=build_galaxy_embed(
-            "Your application has been submitted.\n"
+            f"Your application **#{app_id}** has been submitted.\n"
+            f"Queue position: **{_app_queue_position(guild.id, app_type, app_id)}**\n"
             "You’ll get a DM here when it’s accepted or denied — sit tight.",
             title="Application Submitted",
             color=SUCCESS_COLOR,
@@ -14644,6 +14899,39 @@ def _app_start_dm_embed(app_type: str):
     return embed
 
 
+async def _show_my_app_status(interaction: discord.Interaction, app_type: str):
+    """Ephemeral card: the applicant's recent applications of this type."""
+    if interaction.guild is None:
+        return await interaction.response.send_message("Server only.", ephemeral=True)
+    rows = db.execute(
+        "SELECT id, status, created_at FROM applications WHERE guild_id=? AND user_id=? AND app_type=? "
+        "ORDER BY id DESC LIMIT 5",
+        (interaction.guild.id, interaction.user.id, app_type),
+    ).fetchall()
+    icons = {"pending": "🟡", "accepted": "🟢", "denied": "🔴"}
+    lines = []
+    for app_id, status, created in rows:
+        ts = _app_db_time(created)
+        when = f"<t:{ts}:R>" if ts else "—"
+        lines.append(f"{icons.get(status, '⚪')} **#{app_id}** · {status.title()} · submitted {when}")
+    if not lines:
+        lines = [f"You haven’t submitted a {_app_label(app_type).lower()} yet. Press **Apply** to start one."]
+    cooldown = _app_cooldown_until(interaction.guild.id, interaction.user.id, app_type)
+    if cooldown:
+        lines.append(f"\n⏳ You can reapply <t:{cooldown}:R>.")
+    if not _app_is_open(interaction.guild.id, app_type):
+        lines.append("\n🔴 Applications are currently **closed**.")
+    await interaction.response.send_message(
+        embed=build_galaxy_embed(
+            "\n".join(lines),
+            title=f"Your {_app_label(app_type)}s",
+            color=GALAXY_ACCENT,
+            footer="Steal A Galacticrot  ·  Role Management",
+        ),
+        ephemeral=True,
+    )
+
+
 async def _open_application_modal(interaction: discord.Interaction, app_type: str):
     """Start a DM questionnaire after the Apply button is pressed."""
     if app_type not in ("staff", "helper"):
@@ -14651,6 +14939,28 @@ async def _open_application_modal(interaction: discord.Interaction, app_type: st
     if interaction.guild is None or not isinstance(interaction.user, discord.Member):
         return await interaction.response.send_message(
             "Applications have to be started from inside the server.", ephemeral=True
+        )
+
+    if not _app_is_open(interaction.guild.id, app_type):
+        return await interaction.response.send_message(
+            embed=build_galaxy_embed(
+                "Applications for this role are **closed** right now. Check back later.",
+                title="Applications closed",
+                color=ERROR_COLOR,
+                footer="Steal A Galacticrot  ·  Role Management",
+            ),
+            ephemeral=True,
+        )
+    cooldown = _app_cooldown_until(interaction.guild.id, interaction.user.id, app_type)
+    if cooldown:
+        return await interaction.response.send_message(
+            embed=build_galaxy_embed(
+                f"Your last application was denied. You can reapply <t:{cooldown}:R> (<t:{cooldown}:f>).",
+                title="Application cooldown",
+                color=WARN_COLOR,
+                footer="Steal A Galacticrot  ·  Role Management",
+            ),
+            ephemeral=True,
         )
 
     existing = db.execute(
@@ -14671,7 +14981,11 @@ async def _open_application_modal(interaction: discord.Interaction, app_type: st
             ephemeral=True,
         )
 
-    if interaction.user.id in _active_app_sessions:
+    _old = _active_app_sessions.get(interaction.user.id)
+    if _old is not None and time.time() - _old.get("last_activity", 0) > APP_SESSION_TIMEOUT_SECONDS:
+        _active_app_sessions.pop(interaction.user.id, None)  # abandoned — let them start fresh
+        _old = None
+    if _old is not None:
         return await interaction.response.send_message(
             "You already have an application in progress in your DMs. "
             "Finish it or type `cancel` there first.",
@@ -14680,7 +14994,7 @@ async def _open_application_modal(interaction: discord.Interaction, app_type: st
 
     # Open / verify DM before claiming the session
     try:
-        await interaction.user.send(embed=_app_start_dm_embed(app_type))
+        dm_message = await interaction.user.send(embed=_app_start_dm_embed(app_type))
     except (discord.Forbidden, discord.HTTPException):
         return await interaction.response.send_message(
             "I can’t DM you. Open your DMs (Privacy Settings → allow server members / messages from bots) and try again.",
@@ -14693,12 +15007,23 @@ async def _open_application_modal(interaction: discord.Interaction, app_type: st
         "questions": list(_app_questions(app_type)),
         "answers": [],
         "index": 0,
+        "stage": "questions",
+        "last_activity": time.time(),
     }
     _active_app_sessions[interaction.user.id] = session
-    await interaction.response.send_message(
-        "Check your DMs — the application questions are there.",
-        ephemeral=True,
+    started_embed = discord.Embed(
+        title="Application started",
+        description="Application has been started in your direct messages!",
+        color=APP_STARTED_GREEN,
     )
+    jump_view = discord.ui.View()
+    jump_view.add_item(discord.ui.Button(
+        label="Jump to application",
+        emoji="↗️",
+        style=discord.ButtonStyle.link,
+        url=f"https://discord.com/channels/@me/{dm_message.channel.id}",
+    ))
+    await interaction.response.send_message(embed=started_embed, view=jump_view, ephemeral=True)
     ok = await _dm_app_question(interaction.user, session)
     if not ok:
         await interaction.followup.send(
@@ -14708,8 +15033,9 @@ async def _open_application_modal(interaction: discord.Interaction, app_type: st
 
 
 class StaffAppPanelView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, closed=False):
         super().__init__(timeout=None)
+        self.apply_button.disabled = closed
 
     @discord.ui.button(
         label="Apply", emoji="📝", style=discord.ButtonStyle.primary,
@@ -14718,10 +15044,18 @@ class StaffAppPanelView(discord.ui.View):
     async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await _open_application_modal(interaction, "staff")
 
+    @discord.ui.button(
+        label="My status", emoji="📋", style=discord.ButtonStyle.secondary,
+        custom_id="galaxy_app:status:staff",
+    )
+    async def status_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _show_my_app_status(interaction, "staff")
+
 
 class HelperAppPanelView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, closed=False):
         super().__init__(timeout=None)
+        self.apply_button.disabled = closed
 
     @discord.ui.button(
         label="Apply", emoji="📝", style=discord.ButtonStyle.primary,
@@ -14729,6 +15063,13 @@ class HelperAppPanelView(discord.ui.View):
     )
     async def apply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await _open_application_modal(interaction, "helper")
+
+    @discord.ui.button(
+        label="My status", emoji="📋", style=discord.ButtonStyle.secondary,
+        custom_id="galaxy_app:status:helper",
+    )
+    async def status_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await _show_my_app_status(interaction, "helper")
 
 
 async def _repost_app_decision(guild, *, app_id, app_type, user_id, answers_json, status, reviewer, roles_note):
@@ -14749,12 +15090,7 @@ async def _repost_app_decision(guild, *, app_id, app_type, user_id, answers_json
         color=color,
         timestamp=discord.utils.utcnow(),
     )
-    for name, value in list(answers.items())[:15]:
-        embed.add_field(
-            name=str(name)[:256],
-            value=discord.utils.escape_mentions(str(value))[:1024] or "—",
-            inline=False,
-        )
+    trimmed = _add_answer_fields(embed, dict(list(answers.items())[:15]))
     embed.add_field(
         name="Decision",
         value=f"**{status.title()}** by {reviewer.mention}\n{roles_note}",
@@ -14762,7 +15098,11 @@ async def _repost_app_decision(guild, *, app_id, app_type, user_id, answers_json
     )
     embed.set_footer(text=f"#{app_id}  ·  Steal A Galacticrot  ·  Role Management")
     try:
-        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        await channel.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none(),
+            **({"file": _app_answers_file(app_id, answers)} if trimmed else {}),
+        )
     except (discord.Forbidden, discord.HTTPException):
         logger.exception("Could not post %s application #%s", status, app_id)
 
@@ -14888,9 +15228,12 @@ class ApplicationReviewView(discord.ui.View):
         roles_to_add = []
         if data["app_type"] == "staff":
             role = guild.get_role(ROLE_IDS["trial_moderator"])
+            staff_team = guild.get_role(STAFF_TEAM_ROLE_ID)
             if role:
                 roles_to_add.append(role)
-            role_label = "Trial Moderator"
+            if staff_team:
+                roles_to_add.append(staff_team)
+            role_label = "Trial Moderator + Staff Team"
         else:
             helper = guild.get_role(HELPER_ROLE_ID)
             staff_team = guild.get_role(STAFF_TEAM_ROLE_ID)
@@ -14944,6 +15287,7 @@ class ApplicationReviewView(discord.ui.View):
             roles_note=roles_note,
         )
         await self._delete_pending_message(message)
+        asyncio.create_task(_refresh_app_panel(guild, data["app_type"]))
 
         if member is not None:
             try:
@@ -14958,12 +15302,29 @@ class ApplicationReviewView(discord.ui.View):
                 )
                 if reason:
                     note += f"\n\n**Reason:** {reason}"
+                note += (
+                    "\n\n**Go to these channels:**\n"
+                    f"• <#{STAFF_GUIDELINES_APP_CHANNEL_ID}> — staff guidelines\n"
+                    f"• <#{STAFF_COMMANDS_CHANNEL_ID}> — staff commands\n"
+                    f"• <#{STAFF_ALERTS_CHANNEL_ID}> — staff alerts"
+                )
+                channel_view = discord.ui.View()
+                for _label, _cid in (
+                    ("Staff Guidelines", STAFF_GUIDELINES_APP_CHANNEL_ID),
+                    ("Staff Commands", STAFF_COMMANDS_CHANNEL_ID),
+                    ("Staff Alerts", STAFF_ALERTS_CHANNEL_ID),
+                ):
+                    channel_view.add_item(discord.ui.Button(
+                        label=_label,
+                        style=discord.ButtonStyle.link,
+                        url=f"https://discord.com/channels/{guild.id}/{_cid}",
+                    ))
                 await member.send(embed=build_galaxy_embed(
                     note,
                     title="Application Accepted",
                     color=SUCCESS_COLOR,
                     footer="Steal A Galacticrot  ·  Role Management",
-                ))
+                ), view=channel_view)
             except (discord.Forbidden, discord.HTTPException):
                 pass
 
@@ -15005,13 +15366,14 @@ class ApplicationReviewView(discord.ui.View):
             roles_note=note,
         )
         await self._delete_pending_message(message)
+        asyncio.create_task(_refresh_app_panel(guild, data["app_type"]))
 
         member = guild.get_member(data["user_id"])
         if member is not None:
             try:
                 text = (
                     f"Your **{data['app_type']}** application was **denied**.\n"
-                    "You can apply again later if things change."
+                    f"You can apply again <t:{int(time.time()) + APP_DENY_COOLDOWN_DAYS * 86400}:R>."
                 )
                 if reason:
                     text += f"\n\n**Reason:** {reason}"
@@ -15222,15 +15584,11 @@ async def apppanel_slash(interaction: discord.Interaction, app_type: discord.app
             ephemeral=True,
         )
 
-    if kind == "staff":
-        embed = build_staff_app_panel_embed()
-        view = StaffAppPanelView()
-    else:
-        embed = build_helper_app_panel_embed()
-        view = HelperAppPanelView()
+    embed, view = build_app_panel(kind, interaction.guild)
 
     try:
-        await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+        panel_msg = await channel.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+        _app_set_panel(interaction.guild.id, kind, channel.id, panel_msg.id)
     except (discord.Forbidden, discord.HTTPException):
         logger.exception("Failed to post %s application panel", kind)
         return await interaction.response.send_message(
@@ -15250,6 +15608,48 @@ async def apppanel_slash(interaction: discord.Interaction, app_type: discord.app
     ))
 
 
+@bot.tree.command(
+    name="appstatus",
+    description="Open or close staff or helper applications (updates the panel).",
+)
+@discord.app_commands.guild_only()
+@discord.app_commands.describe(app_type="Which applications", state="Open or closed")
+@discord.app_commands.choices(
+    app_type=[
+        discord.app_commands.Choice(name="Staff applications", value="staff"),
+        discord.app_commands.Choice(name="Helper applications", value="helper"),
+    ],
+    state=[
+        discord.app_commands.Choice(name="Open", value="open"),
+        discord.app_commands.Choice(name="Closed", value="closed"),
+    ],
+)
+async def appstatus_slash(
+    interaction: discord.Interaction,
+    app_type: discord.app_commands.Choice[str],
+    state: discord.app_commands.Choice[str],
+):
+    if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message("Server only.", ephemeral=True)
+    if not _app_can_post_panel(interaction.user):
+        return await interaction.response.send_message(
+            "Only senior staff can open or close applications.", ephemeral=True
+        )
+    kind, is_open = app_type.value, state.value == "open"
+    _app_set_open(interaction.guild.id, kind, is_open)
+    await interaction.response.send_message(
+        f"**{kind.title()}** applications are now **{'open' if is_open else 'closed'}**.",
+        ephemeral=True,
+    )
+    asyncio.create_task(_refresh_app_panel(interaction.guild, kind))
+    asyncio.create_task(send_mod_log(
+        interaction.guild,
+        f"📋 **Applications {'opened' if is_open else 'closed'}**\n"
+        f"Type: {kind}\n"
+        f"By: {interaction.user} (`{interaction.user.id}`)",
+    ))
+
+
 @bot.listen("on_message")
 async def _application_dm_listener(message):
     """Collect answers for in-progress DM applications."""
@@ -15261,6 +15661,18 @@ async def _application_dm_listener(message):
 
     content = (message.content or "").strip()
     if not content:
+        return
+    if time.time() - session.get("last_activity", time.time()) > APP_SESSION_TIMEOUT_SECONDS:
+        _active_app_sessions.pop(message.author.id, None)
+        try:
+            await message.channel.send(embed=build_galaxy_embed(
+                "Your application timed out from inactivity. Start again from the panel anytime.",
+                title="Application expired",
+                color=WARN_COLOR,
+                footer="Steal A Galacticrot  ·  Role Management",
+            ))
+        except (discord.Forbidden, discord.HTTPException):
+            pass
         return
     if content.lower() in {"cancel", "stop", "quit", "exit"}:
         _active_app_sessions.pop(message.author.id, None)
@@ -15275,8 +15687,25 @@ async def _application_dm_listener(message):
             pass
         return
 
-    if len(content) > 1000:
-        content = content[:1000]
+    if session.get("stage") == "review":
+        try:
+            await message.channel.send(
+                "Use the buttons on your review message to **Submit**, **Restart**, or **Cancel**.",
+                delete_after=8,
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        return
+
+    session["last_activity"] = time.time()
+    if len(content) > APP_MAX_ANSWER_LENGTH:
+        content = content[:APP_MAX_ANSWER_LENGTH]
+        try:
+            await message.channel.send(
+                f"Your answer was trimmed to {APP_MAX_ANSWER_LENGTH} characters.", delete_after=6
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
     session["answers"].append(content)
     session["index"] += 1
     await _dm_app_question(message.author, session)
